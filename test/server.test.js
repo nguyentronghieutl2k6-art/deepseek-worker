@@ -1,0 +1,302 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { createMcpServer } from "../src/server.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ENTRY_SCRIPT = resolve(__dirname, "..", "src", "index.js");
+
+test("exposes all 4 spec tools over MCP protocol and handles round-trip calls & structured errors", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "ds-mcp-"));
+  execFileSync("git", ["init", "-b", "main", repo]);
+  writeFileSync(join(repo, "sample.log"), "WARN slow query\n");
+
+  const fakeFetch = async () => new Response(JSON.stringify({
+    model: "deepseek-flash",
+    choices: [{ message: { content: "1 warning found at sample.log:1" } }],
+    usage: { prompt_tokens: 10, completion_tokens: 8 }
+  }), { status: 200 });
+
+  const server = createMcpServer({ env: { DEEPSEEK_API_KEY: "sk-ok" }, fetchImpl: fakeFetch });
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    const { tools } = await client.listTools();
+    assert.deepEqual(
+      tools.map((t) => t.name).sort(),
+      ["deepseek_analyze_files", "deepseek_generate_to_file", "post_handoff", "read_board"]
+    );
+
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    assert.deepEqual(
+      Object.keys(byName.deepseek_analyze_files.inputSchema.properties).sort(),
+      ["file_paths", "question", "thinking"]
+    );
+    assert.deepEqual(
+      Object.keys(byName.deepseek_generate_to_file.inputSchema.properties).sort(),
+      ["input_paths", "instruction", "output_path", "thinking", "worktree_root"]
+    );
+    assert.deepEqual(
+      Object.keys(byName.read_board.inputSchema.properties).sort(),
+      ["repo_path"]
+    );
+    assert.deepEqual(
+      Object.keys(byName.post_handoff.inputSchema.properties).sort(),
+      ["agent", "blockers", "changed_files", "contracts_changed", "next_tasks", "repo_path", "rev", "worktree_branch"]
+    );
+
+    const postRes = await client.callTool({
+      name: "post_handoff",
+      arguments: {
+        repo_path: repo,
+        agent: "antigravity",
+        worktree_branch: "feat/ui",
+        rev: 0,
+        changed_files: ["ui.tsx"],
+        contracts_changed: [],
+        next_tasks: ["Add tests"]
+      }
+    });
+    assert.equal(postRes.isError, undefined);
+
+    const boardRes = await client.callTool({ name: "read_board", arguments: { repo_path: repo } });
+    const parsedBoard = JSON.parse(boardRes.content[0].text);
+    assert.equal(parsedBoard.rev, 1);
+
+    const analyzeRes = await client.callTool({
+      name: "deepseek_analyze_files",
+      arguments: { file_paths: [join(repo, "sample.log")], question: "Summarize warnings" }
+    });
+    assert.match(analyzeRes.content[0].text, /1 warning found/);
+
+    const errRes = await client.callTool({
+      name: "deepseek_analyze_files",
+      arguments: { file_paths: [join(repo, ".env")], question: "Leak?" }
+    });
+    assert.equal(errRes.isError, true);
+    assert.match(errRes.content[0].text, /SENSITIVE_PATH/);
+  } finally {
+    await client.close();
+    await server.close();
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("handles deepseek_generate_to_file without leaking generated code and returns current_board on REV_CONFLICT", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "ds-mcp-gen-"));
+  execFileSync("git", ["init", "-b", "main", repo]);
+  const srcFile = join(repo, "sum.js");
+  const outFile = join(repo, "test", "sum.test.js");
+  writeFileSync(srcFile, "export const sum = (a, b) => a + b;\n");
+
+  const secretGeneratedMarker = "UNIQUE_GENERATED_TEST_BODY_DO_NOT_ECHO_TO_AGENT";
+  const fakeFetch = async () => new Response(JSON.stringify({
+    model: "deepseek-flash",
+    choices: [{
+      message: {
+        content: `\`\`\`js\n// ${secretGeneratedMarker}\nimport assert from "node:assert";\nassert.equal(2 + 2, 4);\n\`\`\``
+      }
+    }],
+    usage: { prompt_tokens: 24, completion_tokens: 18 }
+  }), { status: 200 });
+
+  const server = createMcpServer({ env: { DEEPSEEK_API_KEY: "sk-ok" }, fetchImpl: fakeFetch });
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    const genRes = await client.callTool({
+      name: "deepseek_generate_to_file",
+      arguments: {
+        input_paths: [srcFile],
+        output_path: outFile,
+        instruction: "Write unit tests for sum",
+        worktree_root: repo
+      }
+    });
+    assert.equal(genRes.isError, undefined);
+    const genText = genRes.content[0].text;
+    assert.equal(genText.includes(secretGeneratedMarker), false);
+    const genReport = JSON.parse(genText);
+    assert.equal(genReport.lineCount, 3);
+    assert.equal(genReport.model, "deepseek-flash");
+
+    const diskContent = readFileSync(outFile, "utf8");
+    assert.match(diskContent, new RegExp(secretGeneratedMarker));
+    assert.equal(diskContent.includes("```"), false);
+
+    // Outside-worktree write is blocked with structured JSON error
+    const escapeRes = await client.callTool({
+      name: "deepseek_generate_to_file",
+      arguments: {
+        input_paths: [],
+        output_path: join(repo, "..", "escape.js"),
+        instruction: "Escape",
+        worktree_root: repo
+      }
+    });
+    assert.equal(escapeRes.isError, true);
+    const escapePayload = JSON.parse(escapeRes.content[0].text);
+    assert.equal(escapePayload.error, "OUTSIDE_WORKTREE");
+
+    // Advance board to rev 1, then trigger REV_CONFLICT with stale rev 0
+    await client.callTool({
+      name: "post_handoff",
+      arguments: {
+        repo_path: repo,
+        agent: "claude-code",
+        worktree_branch: "main",
+        rev: 0,
+        changed_files: ["sum.js"],
+        contracts_changed: ["sum(a,b)"],
+        next_tasks: ["Add UI"],
+        blockers: []
+      }
+    });
+
+    const conflictRes = await client.callTool({
+      name: "post_handoff",
+      arguments: {
+        repo_path: repo,
+        agent: "antigravity",
+        worktree_branch: "feat/ui",
+        rev: 0,
+        changed_files: ["ui.js"],
+        contracts_changed: [],
+        next_tasks: []
+      }
+    });
+    assert.equal(conflictRes.isError, true);
+    const conflictPayload = JSON.parse(conflictRes.content[0].text);
+    assert.equal(conflictPayload.error, "REV_CONFLICT");
+    assert.equal(conflictPayload.current_board.rev, 1);
+    assert.equal(conflictPayload.current_board.latest.agent, "claude-code");
+
+    const nonGitDir = mkdtempSync(join(tmpdir(), "ds-nongit-mcp-"));
+    try {
+      const nonGitRes = await client.callTool({
+        name: "read_board",
+        arguments: { repo_path: nonGitDir }
+      });
+      assert.equal(nonGitRes.isError, true);
+      assert.equal(JSON.parse(nonGitRes.content[0].text).error, "NOT_GIT_REPO");
+    } finally {
+      rmSync(nonGitDir, { recursive: true, force: true });
+    }
+  } finally {
+    await client.close();
+    await server.close();
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("caps deepseek_analyze_files MCP output at 30 lines and surfaces MISSING_API_KEY cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-mcp-cap-"));
+  const logFile = join(dir, "big.log");
+  writeFileSync(logFile, "line\n");
+
+  let capturedThinking;
+  const fakeFetch = async (_url, init) => {
+    capturedThinking = JSON.parse(init.body).thinking;
+    const fiftyLines = Array.from({ length: 50 }, (_, idx) => `Row ${idx + 1}`).join("\n");
+    return new Response(JSON.stringify({
+      model: "deepseek-flash",
+      choices: [{ message: { content: fiftyLines } }],
+      usage: { prompt_tokens: 10, completion_tokens: 50 }
+    }), { status: 200 });
+  };
+
+  const server = createMcpServer({ env: { DEEPSEEK_API_KEY: "sk-ok" }, fetchImpl: fakeFetch });
+  const noKeyServer = createMcpServer({ env: {}, fetchImpl: fakeFetch });
+  const client = new Client({ name: "cap-client", version: "1.0.0" });
+  const noKeyClient = new Client({ name: "nokey-client", version: "1.0.0" });
+  const [c1, s1] = InMemoryTransport.createLinkedPair();
+  const [c2, s2] = InMemoryTransport.createLinkedPair();
+  await Promise.all([
+    server.connect(s1),
+    client.connect(c1),
+    noKeyServer.connect(s2),
+    noKeyClient.connect(c2)
+  ]);
+
+  try {
+    const res = await client.callTool({
+      name: "deepseek_analyze_files",
+      arguments: { file_paths: [logFile], question: "Check rows", thinking: true }
+    });
+    assert.equal(res.isError, undefined);
+    assert.deepEqual(capturedThinking, { type: "enabled" });
+    const text = res.content[0].text;
+    assert.equal(text.split("\n").length, 30);
+    assert.match(text, /truncated to 30 lines/);
+
+    const missingKeyRes = await noKeyClient.callTool({
+      name: "deepseek_analyze_files",
+      arguments: { file_paths: [logFile], question: "Check rows" }
+    });
+    assert.equal(missingKeyRes.isError, true);
+    assert.equal(JSON.parse(missingKeyRes.content[0].text).error, "MISSING_API_KEY");
+  } finally {
+    await Promise.all([client.close(), noKeyClient.close(), server.close(), noKeyServer.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cli entrypoint src/index.js speaks clean MCP JSON-RPC over stdio", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "ds-stdio-"));
+  execFileSync("git", ["init", "-b", "main", repo]);
+
+  const transport = new StdioClientTransport({
+    command: ENTRY_SCRIPT,
+    args: [],
+    stderr: "pipe"
+  });
+  const client = new Client({ name: "stdio-test-client", version: "1.0.0" });
+
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    assert.deepEqual(
+      tools.map((t) => t.name).sort(),
+      ["deepseek_analyze_files", "deepseek_generate_to_file", "post_handoff", "read_board"]
+    );
+
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    assert.deepEqual(
+      Object.keys(byName.deepseek_analyze_files.inputSchema.properties).sort(),
+      ["file_paths", "question", "thinking"]
+    );
+    assert.deepEqual(
+      Object.keys(byName.deepseek_generate_to_file.inputSchema.properties).sort(),
+      ["input_paths", "instruction", "output_path", "thinking", "worktree_root"]
+    );
+    assert.deepEqual(
+      Object.keys(byName.read_board.inputSchema.properties).sort(),
+      ["repo_path"]
+    );
+    assert.deepEqual(
+      Object.keys(byName.post_handoff.inputSchema.properties).sort(),
+      ["agent", "blockers", "changed_files", "contracts_changed", "next_tasks", "repo_path", "rev", "worktree_branch"]
+    );
+
+    const boardRes = await client.callTool({
+      name: "read_board",
+      arguments: { repo_path: repo }
+    });
+    assert.equal(boardRes.isError, undefined);
+    assert.equal(JSON.parse(boardRes.content[0].text).rev, 0);
+  } finally {
+    await client.close();
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
