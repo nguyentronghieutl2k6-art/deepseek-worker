@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const MAX_HISTORY = 20;
+const STALE_LOCK_MS = 10_000;
+const LOCK_WAIT_TIMEOUT_MS = 5_000;
 let tmpSeq = 0;
 
 export function resolveGitCommonDir(repoPath = process.cwd()) {
@@ -97,44 +99,101 @@ async function writeAtomic(dir, filename, content) {
   await rename(tmpPath, finalPath);
 }
 
+function sleep(ms) {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+async function withBoardLock(multiAgentDir, fn) {
+  const lockPath = join(multiAgentDir, "board.lock");
+  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+  let attempt = 0;
+  let handle;
+
+  while (true) {
+    try {
+      handle = await open(lockPath, "wx");
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") {
+        throw err;
+      }
+      try {
+        const st = await stat(lockPath);
+        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr?.code === "ENOENT") {
+          continue;
+        }
+      }
+      if (Date.now() >= deadline) {
+        const timeoutErr = new Error(`Timed out waiting for board lock: ${lockPath}`);
+        timeoutErr.code = "BOARD_LOCK_TIMEOUT";
+        throw timeoutErr;
+      }
+      const delayMs = Math.min(5 + attempt * 5, 50) + Math.floor(Math.random() * 5);
+      attempt += 1;
+      await sleep(delayMs);
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const [ownedStat, currentStat] = await Promise.all([handle.stat(), stat(lockPath)]);
+      if (ownedStat.ino === currentStat.ino) {
+        await unlink(lockPath);
+      }
+    } catch {
+      // Preserve primary outcome from fn()
+    }
+    await handle.close().catch(() => {});
+  }
+}
+
 export async function postHandoff(input) {
   const commonDir = resolveGitCommonDir(input.repoPath);
   const multiAgentDir = join(commonDir, "multi-agent");
   await mkdir(multiAgentDir, { recursive: true });
 
-  const current = await readBoardFromCommonDir(commonDir);
-  if (input.rev !== current.rev) {
-    const err = new Error(
-      `Board revision conflict: expected rev ${current.rev}, received rev ${input.rev}`
-    );
-    err.code = "REV_CONFLICT";
-    err.board = current;
-    throw err;
-  }
+  return withBoardLock(multiAgentDir, async () => {
+    const current = await readBoardFromCommonDir(commonDir);
+    if (input.rev !== current.rev) {
+      const err = new Error(
+        `Board revision conflict: expected rev ${current.rev}, received rev ${input.rev}`
+      );
+      err.code = "REV_CONFLICT";
+      err.board = current;
+      throw err;
+    }
 
-  const nextRev = current.rev + 1;
-  const updatedAt = new Date().toISOString();
-  const entry = {
-    rev: nextRev,
-    updatedAt,
-    agent: input.agent,
-    worktreeBranch: input.worktreeBranch,
-    changedFiles: [...(input.changedFiles ?? [])],
-    contractsChanged: [...(input.contractsChanged ?? [])],
-    nextTasks: [...(input.nextTasks ?? [])],
-    blockers: [...(input.blockers ?? [])]
-  };
+    const nextRev = current.rev + 1;
+    const updatedAt = new Date().toISOString();
+    const entry = {
+      rev: nextRev,
+      updatedAt,
+      agent: input.agent,
+      worktreeBranch: input.worktreeBranch,
+      changedFiles: [...(input.changedFiles ?? [])],
+      contractsChanged: [...(input.contractsChanged ?? [])],
+      nextTasks: [...(input.nextTasks ?? [])],
+      blockers: [...(input.blockers ?? [])]
+    };
 
-  const history = [...current.history, entry].slice(-MAX_HISTORY);
-  const nextBoard = {
-    rev: nextRev,
-    updatedAt,
-    latest: entry,
-    history
-  };
+    const history = [...current.history, entry].slice(-MAX_HISTORY);
+    const nextBoard = {
+      rev: nextRev,
+      updatedAt,
+      latest: entry,
+      history
+    };
 
-  await writeAtomic(multiAgentDir, "board.json", `${JSON.stringify(nextBoard, null, 2)}\n`);
-  await writeAtomic(multiAgentDir, "HANDOFF.live.md", renderHandoffMarkdown(nextBoard));
+    await writeAtomic(multiAgentDir, "board.json", `${JSON.stringify(nextBoard, null, 2)}\n`);
+    await writeAtomic(multiAgentDir, "HANDOFF.live.md", renderHandoffMarkdown(nextBoard));
 
-  return nextBoard;
+    return nextBoard;
+  });
 }

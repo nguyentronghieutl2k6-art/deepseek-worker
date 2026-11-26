@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -116,6 +116,89 @@ test("caps history at 20 entries and renders HANDOFF.live.md metadata", async ()
     assert.match(liveMd, /contract-24/);
     assert.match(liveMd, /task-24/);
     assert.match(liveMd, /waiting-on-api/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("serializes concurrent postHandoff calls across worktrees via board.lock and cleans up stale locks", async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-board-race-"));
+  const mainRepo = join(base, "main");
+  const uiWorktree = join(base, "wt-ui");
+  try {
+    execFileSync("git", ["init", "-b", "main", mainRepo]);
+    execFileSync("git", ["-C", mainRepo, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", mainRepo, "config", "user.name", "Test"]);
+    execFileSync("git", ["-C", mainRepo, "commit", "--allow-empty", "-m", "init"]);
+    execFileSync("git", ["-C", mainRepo, "worktree", "add", "-b", "feat/ui", uiWorktree]);
+
+    const settle = (p) =>
+      p.then(
+        (value) => ({ status: "fulfilled", value }),
+        (reason) => ({ status: "rejected", reason })
+      );
+
+    const results = await Promise.all([
+      settle(
+        postHandoff({
+          repoPath: mainRepo,
+          agent: "claude-code",
+          worktreeBranch: "main",
+          rev: 0,
+          changedFiles: ["src/api.js"],
+          contractsChanged: ["ApiV1"],
+          nextTasks: ["Wire UI"]
+        })
+      ),
+      settle(
+        postHandoff({
+          repoPath: uiWorktree,
+          agent: "antigravity",
+          worktreeBranch: "feat/ui",
+          rev: 0,
+          changedFiles: ["src/ui.js"],
+          contractsChanged: ["UiProps"],
+          nextTasks: ["Add tests"]
+        })
+      )
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal(fulfilled[0].value.rev, 1);
+    assert.equal(rejected[0].reason.code, "REV_CONFLICT");
+    assert.equal(rejected[0].reason.board?.rev, 1);
+    assert.equal(rejected[0].reason.board?.latest.agent, fulfilled[0].value.latest.agent);
+
+    const multiAgentDir = join(resolveGitCommonDir(mainRepo), "multi-agent");
+    const lockPath = join(multiAgentDir, "board.lock");
+    assert.equal(existsSync(lockPath), false);
+
+    const liveBoard = await readBoard(uiWorktree);
+    const liveMd = readFileSync(join(multiAgentDir, "HANDOFF.live.md"), "utf8");
+    assert.equal(liveBoard.rev, 1);
+    assert.match(liveMd, new RegExp(liveBoard.latest.agent));
+
+    // Verify stale lock (> 10s old) is reclaimed cleanly
+    mkdirSync(multiAgentDir, { recursive: true });
+    writeFileSync(lockPath, "stale-lock", "utf8");
+    const staleDate = new Date(Date.now() - 15_000);
+    utimesSync(lockPath, staleDate, staleDate);
+
+    const afterStale = await postHandoff({
+      repoPath: uiWorktree,
+      agent: "antigravity",
+      worktreeBranch: "feat/ui",
+      rev: 1,
+      changedFiles: ["src/recovered.js"],
+      contractsChanged: [],
+      nextTasks: []
+    });
+    assert.equal(afterStale.rev, 2);
+    assert.equal(existsSync(lockPath), false);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
