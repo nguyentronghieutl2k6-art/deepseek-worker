@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
-import { validateReadPaths, validateWritePath } from "./sandbox.js";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { isSensitivePath, validateReadPaths, validateWritePath } from "./sandbox.js";
 
 const DEFAULT_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_MODEL = "deepseek-flash";
@@ -270,11 +270,17 @@ export async function generateToFile({
     throw createError("EMPTY_PATHS", "inputPaths must be an array");
   }
 
-  await validateWritePath(outputPath, worktreeRoot);
+  const { realWorktreeRoot } = await validateWritePath(outputPath, worktreeRoot);
 
   let filesContext = "";
   if (inputPaths.length > 0) {
-    const validatedInputs = await validateReadPaths(inputPaths);
+    const resolvedInputs = inputPaths.map((p) => {
+      if (typeof p === "string" && p.trim().length > 0 && !isAbsolute(p) && !isSensitivePath(p)) {
+        return resolve(realWorktreeRoot, p);
+      }
+      return p;
+    });
+    const validatedInputs = await validateReadPaths(resolvedInputs);
     filesContext = await buildFilesContext(validatedInputs);
   }
 

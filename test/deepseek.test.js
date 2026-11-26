@@ -149,6 +149,60 @@ test("generateToFile allows empty inputPaths [] for pure generation and blocks o
   }
 });
 
+test("generateToFile resolves relative inputPaths against worktreeRoot rather than process.cwd() while still blocking sensitive relative paths", async () => {
+  const originalCwd = process.cwd();
+  const otherCwd = mkdtempSync(join(tmpdir(), "ds-cwd-"));
+  const wt = mkdtempSync(join(tmpdir(), "ds-rel-wt-"));
+
+  writeFileSync(join(otherCwd, "math.js"), "export const FROM_WRONG_CWD = true;\n");
+  writeFileSync(join(wt, "math.js"), "export const multiply = (a, b) => a * b;\n");
+  writeFileSync(join(wt, ".env"), "SECRET_TOKEN=nope\n");
+
+  let capturedPrompt = "";
+  const fakeFetch = async (_url, init) => {
+    capturedPrompt = JSON.stringify(JSON.parse(init.body).messages);
+    return new Response(JSON.stringify({
+      model: "deepseek-flash",
+      choices: [{ message: { content: "export const ok = true;\n" } }],
+      usage: { prompt_tokens: 20, completion_tokens: 6 }
+    }), { status: 200 });
+  };
+
+  try {
+    process.chdir(otherCwd);
+
+    const res = await generateToFile({
+      inputPaths: ["math.js"],
+      outputPath: "test/math.test.js",
+      instruction: "Generate test for multiply",
+      worktreeRoot: wt,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+
+    assert.match(capturedPrompt, /multiply = \(a, b\) => a \* b/);
+    assert.doesNotMatch(capturedPrompt, /FROM_WRONG_CWD/);
+    assert.equal(res.outputPath, join(wt, "test", "math.test.js"));
+    assert.equal(readFileSync(join(wt, "test", "math.test.js"), "utf8"), "export const ok = true;\n");
+
+    await assert.rejects(
+      () => generateToFile({
+        inputPaths: [".env"],
+        outputPath: "test/out.js",
+        instruction: "Attempt reading secret",
+        worktreeRoot: wt,
+        env: { DEEPSEEK_API_KEY: "sk-test-real" },
+        fetchImpl: fakeFetch
+      }),
+      (err) => err.code === "SENSITIVE_PATH"
+    );
+  } finally {
+    process.chdir(originalCwd);
+    rmSync(otherCwd, { recursive: true, force: true });
+    rmSync(wt, { recursive: true, force: true });
+  }
+});
+
 test("callDeepSeek handles custom DEEPSEEK_BASE_URL, DEEPSEEK_MODEL, HTTP errors, and empty responses", async () => {
   let seenUrl;
   let seenAuth;
