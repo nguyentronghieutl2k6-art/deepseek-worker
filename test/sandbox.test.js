@@ -183,3 +183,31 @@ test("validateWritePath handles INVALID_WORKTREE, sibling prefix collision, dang
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("resolves dangling relative symlinks against realpath of symlinked parent directory", async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-wt-relsym-"));
+  const wt = join(base, "wt");
+  const outside = join(base, "outside");
+  mkdirSync(join(wt, "a", "b"), { recursive: true });
+  mkdirSync(outside);
+
+  // wt/a/b/rootlink -> wt, and wt/escape -> ../outside/pwn.js (dangling)
+  symlinkSync(wt, join(wt, "a", "b", "rootlink"));
+  symlinkSync("../outside/pwn.js", join(wt, "escape"));
+
+  // wt/shortcut -> wt/a/b, and wt/a/b/rel -> ../../inside.js (dangling, resolves inside wt)
+  symlinkSync(join(wt, "a", "b"), join(wt, "shortcut"));
+  symlinkSync("../../inside.js", join(wt, "a", "b", "rel"));
+
+  try {
+    await assert.rejects(
+      () => validateWritePath(join(wt, "a", "b", "rootlink", "escape"), wt),
+      (err) => err.code === "OUTSIDE_WORKTREE"
+    );
+
+    const allowed = await validateWritePath(join(wt, "shortcut", "rel"), wt);
+    assert.equal(allowed.resolvedOutputPath, join(allowed.realWorktreeRoot, "inside.js"));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

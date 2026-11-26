@@ -147,14 +147,20 @@ async function resolveTargetRealPath(initialPath) {
       try {
         const lst = await lstat(current);
         if (lst.isSymbolicLink()) {
-          const linkTarget = await readlink(current);
-          const resolvedLink = resolve(dirname(current), linkTarget);
+          const [realParent, linkTarget] = await Promise.all([
+            realpath(dirname(current)),
+            readlink(current)
+          ]);
+          const resolvedLink = resolve(realParent, linkTarget);
           candidate = tail.length > 0 ? join(resolvedLink, ...tail) : resolvedLink;
           hops += 1;
           restarted = true;
           break;
         }
       } catch (lstatErr) {
+        if (lstatErr?.code === "ELOOP") {
+          throw createError("OUTSIDE_WORKTREE", `Symbolic link loop detected: ${initialPath}`, lstatErr);
+        }
         if (lstatErr?.code !== "ENOENT" && lstatErr?.code !== "ENOTDIR") {
           throw lstatErr;
         }
