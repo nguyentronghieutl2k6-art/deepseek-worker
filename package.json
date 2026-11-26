@@ -1,0 +1,16 @@
+{
+  "name": "deepseek-worker",
+  "version": "2.0.0",
+  "type": "module",
+  "bin": {
+    "deepseek-worker": "./src/index.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  }
+}
