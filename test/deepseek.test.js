@@ -1,0 +1,255 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  analyzeFiles,
+  callDeepSeek,
+  capLines,
+  generateToFile,
+  stripCodeFences
+} from "../src/deepseek.js";
+
+test("analyzeFiles sends file contents to deepseek-flash and caps summary at 30 lines", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-api-"));
+  const logFile = join(dir, "app.log");
+  writeFileSync(logFile, "ERROR at line 1\nOK at line 2\n");
+
+  let capturedBody;
+  const fakeFetch = async (url, init) => {
+    assert.equal(url, "https://api.deepseek.com/chat/completions");
+    capturedBody = JSON.parse(init.body);
+    const fortyLines = Array.from({ length: 40 }, (_, i) => `Line ${i + 1}`).join("\n");
+    return new Response(JSON.stringify({
+      model: "deepseek-flash",
+      choices: [{ message: { content: fortyLines } }],
+      usage: { prompt_tokens: 50, completion_tokens: 40 }
+    }), { status: 200 });
+  };
+
+  try {
+    const res = await analyzeFiles({
+      filePaths: [logFile],
+      question: "Find errors",
+      thinking: true,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(capturedBody.model, "deepseek-flash");
+    assert.deepEqual(capturedBody.thinking, { type: "enabled" });
+    assert.match(JSON.stringify(capturedBody.messages), /ERROR at line 1/);
+    assert.match(JSON.stringify(capturedBody.messages), /Find errors/);
+    assert.equal(res.summary.split("\n").length, 30);
+    assert.match(res.summary, /truncated to 30 lines/);
+    assert.deepEqual(res.filesRead, [logFile]);
+    assert.equal(res.model, "deepseek-flash");
+    assert.deepEqual(res.usage, { prompt_tokens: 50, completion_tokens: 40 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("generateToFile strips markdown code fences, writes directly to disk, and omits raw code from return object", async () => {
+  const wt = mkdtempSync(join(tmpdir(), "ds-gen-"));
+  const srcFile = join(wt, "math.js");
+  const outFile = join(wt, "test", "math.test.js");
+  writeFileSync(srcFile, "export const add = (a, b) => a + b;\n");
+
+  const fakeFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.deepEqual(body.thinking, { type: "disabled" });
+    return new Response(JSON.stringify({
+      model: "deepseek-flash",
+      choices: [{ message: { content: "```js\nimport assert from 'node:assert';\nassert.equal(1 + 1, 2);\n```" } }],
+      usage: { prompt_tokens: 30, completion_tokens: 20 }
+    }), { status: 200 });
+  };
+
+  try {
+    const result = await generateToFile({
+      inputPaths: [srcFile],
+      outputPath: outFile,
+      instruction: "Write unit tests",
+      worktreeRoot: wt,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    const written = readFileSync(outFile, "utf8");
+    assert.equal(written.includes("```"), false);
+    assert.match(written, /assert\.equal\(1 \+ 1, 2\)/);
+    assert.equal("content" in result, false);
+    assert.equal(result.lineCount, 2);
+    assert.equal(result.byteCount, Buffer.byteLength(written, "utf8"));
+    assert.equal(result.outputPath, outFile);
+  } finally {
+    rmSync(wt, { recursive: true, force: true });
+  }
+});
+
+test("rejects missing or placeholder DEEPSEEK_API_KEY with MISSING_API_KEY", async () => {
+  const wt = mkdtempSync(join(tmpdir(), "ds-key-"));
+  const f = join(wt, "a.txt");
+  writeFileSync(f, "hi");
+  try {
+    await assert.rejects(
+      () => analyzeFiles({ filePaths: [f], question: "?", env: { DEEPSEEK_API_KEY: "YOUR_DEEPSEEK_API_KEY" } }),
+      (err) => err.code === "MISSING_API_KEY"
+    );
+    await assert.rejects(
+      () => analyzeFiles({ filePaths: [f], question: "?", env: {} }),
+      (err) => err.code === "MISSING_API_KEY"
+    );
+  } finally {
+    rmSync(wt, { recursive: true, force: true });
+  }
+});
+
+test("generateToFile allows empty inputPaths [] for pure generation and blocks outside-worktree writes", async () => {
+  const wt = mkdtempSync(join(tmpdir(), "ds-empty-in-"));
+  const outFile = join(wt, "fixtures", "users.json");
+
+  let fetchCalls = 0;
+  const fakeFetch = async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({
+      model: "deepseek-flash",
+      choices: [{ message: { content: "```json\n[\n  {\"id\": 1}\n]\n```" } }],
+      usage: { prompt_tokens: 12, completion_tokens: 8 }
+    }), { status: 200 });
+  };
+
+  try {
+    const res = await generateToFile({
+      inputPaths: [],
+      outputPath: outFile,
+      instruction: "Generate 1 user fixture",
+      worktreeRoot: wt,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(res.lineCount, 3);
+    assert.deepEqual(JSON.parse(readFileSync(outFile, "utf8")), [{ id: 1 }]);
+
+    await assert.rejects(
+      () => generateToFile({
+        inputPaths: [],
+        outputPath: join(wt, "..", "escape.js"),
+        instruction: "Attempt escape",
+        worktreeRoot: wt,
+        env: { DEEPSEEK_API_KEY: "sk-test-real" },
+        fetchImpl: fakeFetch
+      }),
+      (err) => err.code === "OUTSIDE_WORKTREE"
+    );
+    assert.equal(fetchCalls, 1);
+  } finally {
+    rmSync(wt, { recursive: true, force: true });
+  }
+});
+
+test("callDeepSeek handles custom DEEPSEEK_BASE_URL, DEEPSEEK_MODEL, HTTP errors, and empty responses", async () => {
+  let seenUrl;
+  let seenAuth;
+  let seenModel;
+
+  const okRes = await callDeepSeek({
+    messages: [{ role: "user", content: "ping" }],
+    env: {
+      DEEPSEEK_API_KEY: "sk-custom-key",
+      DEEPSEEK_BASE_URL: "https://custom.deepseek.local/v1/",
+      DEEPSEEK_MODEL: "deepseek-chat"
+    },
+    fetchImpl: async (url, init) => {
+      seenUrl = url;
+      seenAuth = init.headers.Authorization;
+      seenModel = JSON.parse(init.body).model;
+      return new Response(JSON.stringify({
+        model: "deepseek-chat",
+        choices: [{ message: { content: "pong" } }],
+        usage: { total_tokens: 5 }
+      }), { status: 200 });
+    }
+  });
+
+  assert.equal(seenUrl, "https://custom.deepseek.local/v1/chat/completions");
+  assert.equal(seenAuth, "Bearer sk-custom-key");
+  assert.equal(seenModel, "deepseek-chat");
+  assert.equal(okRes.content, "pong");
+
+  await assert.rejects(
+    () => callDeepSeek({
+      messages: [{ role: "user", content: "ping" }],
+      env: { DEEPSEEK_API_KEY: "sk-custom-key" },
+      fetchImpl: async () => new Response("rate limited", { status: 429 })
+    }),
+    (err) => err.code === "DEEPSEEK_HTTP_ERROR"
+  );
+
+  await assert.rejects(
+    () => callDeepSeek({
+      messages: [{ role: "user", content: "ping" }],
+      env: { DEEPSEEK_API_KEY: "sk-custom-key" },
+      fetchImpl: async () => new Response(JSON.stringify({
+        model: "deepseek-flash",
+        choices: [{ message: { content: "   " } }]
+      }), { status: 200 })
+    }),
+    (err) => err.code === "DEEPSEEK_EMPTY_RESPONSE"
+  );
+
+  await assert.rejects(
+    () => callDeepSeek({
+      messages: [{ role: "user", content: "slow" }],
+      env: { DEEPSEEK_API_KEY: "sk-custom-key" },
+      timeoutMs: 20,
+      fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      })
+    }),
+    (err) => err.code === "DEEPSEEK_HTTP_ERROR"
+  );
+});
+
+test("analyzeFiles enforces sandbox sensitive file checks before calling DeepSeek", async () => {
+  const wt = mkdtempSync(join(tmpdir(), "ds-sec-"));
+  const envFile = join(wt, ".env");
+  writeFileSync(envFile, "SECRET=123\n");
+  let fetchCalled = false;
+
+  try {
+    await assert.rejects(
+      () => analyzeFiles({
+        filePaths: [envFile],
+        question: "What is inside?",
+        env: { DEEPSEEK_API_KEY: "sk-test-real" },
+        fetchImpl: async () => {
+          fetchCalled = true;
+          return new Response("{}", { status: 200 });
+        }
+      }),
+      (err) => err.code === "SENSITIVE_PATH"
+    );
+    assert.equal(fetchCalled, false);
+  } finally {
+    rmSync(wt, { recursive: true, force: true });
+  }
+});
+
+test("stripCodeFences and capLines handle edge cases cleanly", () => {
+  assert.equal(stripCodeFences("```ts\nconst a = 1;\n```"), "const a = 1;");
+  assert.equal(stripCodeFences("  ```\nhello\n```  "), "hello");
+  assert.equal(stripCodeFences("  indent preserved\nline 2\n"), "  indent preserved\nline 2\n");
+
+  const multiBlock = "```sh\necho 1\n```\n\n```sh\necho 2\n```";
+  assert.equal(stripCodeFences(multiBlock), multiBlock);
+
+  const shortText = "a\nb\nc";
+  assert.equal(capLines(shortText, 5), "a\nb\nc");
+
+  const sixLines = "1\n2\n3\n4\n5\n6";
+  const capped = capLines(sixLines, 4);
+  assert.equal(capped.split("\n").length, 4);
+  assert.match(capped, /truncated to 4 lines/);
+});
