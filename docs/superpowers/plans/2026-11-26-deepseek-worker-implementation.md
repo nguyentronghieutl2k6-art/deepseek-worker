@@ -25,7 +25,7 @@ graph TD
 
 **Tech Stack:** Node.js >= 22 ESM (`node:test`, built-in `fetch`, `node:fs/promises`, `node:child_process`), `@modelcontextprotocol/sdk` (`^1.32.2`), `zod` (`^4.6.7`).
 
-**Spec:** [2026-11-26-multi-agent-workflow-v2-design.md](file:///home/hieu/.gemini/antigravity/scratch/deepseek-worker/docs/superpowers/specs/2026-11-26-multi-agent-workflow-v2-design.md)
+**Spec:** [2026-11-26-multi-agent-workflow-v2-design.md](./docs/superpowers/specs/2026-11-26-multi-agent-workflow-v2-design.md)
 
 ## Global Constraints
 
@@ -48,10 +48,10 @@ graph TD
 ### Task 1: Khởi tạo Package & Module Shared Board xuyên Git Worktree
 
 **Files:**
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/package.json`
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/.gitignore`
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/src/board.js`
-- Test: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/test/board.test.js`
+- Create: `package.json`
+- Create: `.gitignore`
+- Create: `src/board.js`
+- Test: `test/board.test.js`
 
 **Interfaces:**
 - Consumes: none
@@ -62,7 +62,7 @@ graph TD
 
 - [ ] **Step 1: Tạo `package.json`, `.gitignore` và cài đặt dependencies**
 
-Trong `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/package.json`: khai báo `"name": "deepseek-worker"`, `"version": "2.0.0"`, `"type": "module"`, `"bin": { "deepseek-worker": "./src/index.js" }`, `"scripts": { "test": "node --test test/*.test.js", "start": "node src/index.js" }`, `"dependencies": { "@modelcontextprotocol/sdk": "^1.32.2", "zod": "^4.6.7" }`. Tạo `.gitignore` bỏ qua `node_modules/`. Chạy `npm install`.
+Trong `package.json`: khai báo `"name": "deepseek-worker"`, `"version": "2.0.0"`, `"type": "module"`, `"bin": { "deepseek-worker": "./src/index.js" }`, `"scripts": { "test": "node --test test/*.test.js", "start": "node src/index.js" }`, `"dependencies": { "@modelcontextprotocol/sdk": "^1.32.2", "zod": "^4.6.7" }`. Tạo `.gitignore` bỏ qua `node_modules/`. Chạy `npm install`.
 
 - [ ] **Step 2: Viết failing test trong `test/board.test.js`**
 
@@ -139,7 +139,7 @@ test("rejects non-git directory with NOT_GIT_REPO", () => {
 
 - [ ] **Step 3: Chạy test xác nhận fail**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: FAIL (`Cannot find module '../src/board.js'`)
 
 - [ ] **Step 4: Cài đặt `src/board.js`**
@@ -148,17 +148,17 @@ Dùng `execFileSync("git", ["-C", targetPath, "rev-parse", "--path-format=absolu
 
 - [ ] **Step 5: Chạy test xác nhận pass & commit**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: PASS (2/2 tests)
-Commit vào git repo `/home/hieu/.gemini/antigravity/scratch/deepseek-worker`: `feat(board): add shared git-common-dir board with optimistic rev locking`
+Commit vào git repo `.`: `feat(board): add shared git-common-dir board with optimistic rev locking`
 
 ---
 
 ### Task 2: Module Rào chắn Đường dẫn & Bảo vệ Bí mật (`sandbox.js`)
 
 **Files:**
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/src/sandbox.js`
-- Test: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/test/sandbox.test.js`
+- Create: `src/sandbox.js`
+- Test: `test/sandbox.test.js`
 
 **Interfaces:**
 - Consumes: none
@@ -244,7 +244,7 @@ test("rejects total input bytes exceeding maxBytes", async () => {
 
 - [ ] **Step 2: Chạy test xác nhận fail**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: FAIL (`Cannot find module '../src/sandbox.js'`)
 
 - [ ] **Step 3: Cài đặt `src/sandbox.js`**
@@ -253,7 +253,7 @@ Trong `validateWritePath(outputPath, worktreeRoot)`: phân giải `realpath(work
 
 - [ ] **Step 4: Chạy test xác nhận pass & commit**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: PASS
 Commit: `feat(sandbox): enforce worktree write boundary, symlink check, and secret guard`
 
@@ -262,8 +262,8 @@ Commit: `feat(sandbox): enforce worktree write boundary, symlink check, and secr
 ### Task 3: Module DeepSeek Path-Based Engine (`deepseek.js`)
 
 **Files:**
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/src/deepseek.js`
-- Test: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/test/deepseek.test.js`
+- Create: `src/deepseek.js`
+- Test: `test/deepseek.test.js`
 
 **Interfaces:**
 - Consumes: `validateReadPaths`, `validateWritePath` from `./sandbox.js`
@@ -370,7 +370,7 @@ test("rejects missing or placeholder DEEPSEEK_API_KEY with MISSING_API_KEY", asy
 
 - [ ] **Step 2: Chạy test xác nhận fail**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: FAIL (`Cannot find module '../src/deepseek.js'`)
 
 - [ ] **Step 3: Cài đặt `src/deepseek.js`**
@@ -379,7 +379,7 @@ Thực thi `callDeepSeek`, `stripCodeFences`, `capLines`, `analyzeFiles`, `gener
 
 - [ ] **Step 4: Chạy test xác nhận pass & commit**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: PASS
 Commit: `feat(deepseek): add path-based analyzeFiles and generateToFile with fence stripping`
 
@@ -388,9 +388,9 @@ Commit: `feat(deepseek): add path-based analyzeFiles and generateToFile with fen
 ### Task 4: Đóng gói MCP Server (`server.js` & `index.js`) và Kiểm thử Giao thức MCP
 
 **Files:**
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/src/server.js`
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/src/index.js`
-- Test: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/test/server.test.js`
+- Create: `src/server.js`
+- Create: `src/index.js`
+- Test: `test/server.test.js`
 
 **Interfaces:**
 - Consumes: `readBoard`, `postHandoff` from `./board.js`; `analyzeFiles`, `generateToFile` from `./deepseek.js`
@@ -478,7 +478,7 @@ test("exposes all 4 spec tools over MCP protocol and handles round-trip calls & 
 
 - [ ] **Step 2: Chạy test xác nhận fail**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: FAIL (`Cannot find module '../src/server.js'`)
 
 - [ ] **Step 3: Cài đặt `src/server.js` và `src/index.js`**
@@ -487,7 +487,7 @@ Sử dụng `McpServer.registerTool` với schema `zod` cho cả 4 công cụ đ
 
 - [ ] **Step 4: Chạy test xác nhận pass & commit**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: PASS
 Commit: `feat(mcp): wire 4 MCP tools over stdio and add protocol integration tests`
 
@@ -496,13 +496,13 @@ Commit: `feat(mcp): wire 4 MCP tools over stdio and add protocol integration tes
 ### Task 5: Bộ Skill `/handoff`, Rule Mẫu & Trình Gắn Cấu hình Không Phá hủy
 
 **Files:**
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/templates/skills/handoff/SKILL.md`
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/templates/commands/handoff.md`
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/templates/AGENTS.multi-agent.md`
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/templates/CLAUDE.multi-agent.md`
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/scripts/install-customizations.js`
-- Create: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/README.md`
-- Test: `/home/hieu/.gemini/antigravity/scratch/deepseek-worker/test/install.test.js`
+- Create: `templates/skills/handoff/SKILL.md`
+- Create: `templates/commands/handoff.md`
+- Create: `templates/AGENTS.multi-agent.md`
+- Create: `templates/CLAUDE.multi-agent.md`
+- Create: `scripts/install-customizations.js`
+- Create: `README.md`
+- Test: `test/install.test.js`
 
 **Interfaces:**
 - Consumes: đường dẫn thực thi `src/index.js` từ Task 4
@@ -563,7 +563,7 @@ test("merges deepseek-worker into mcp_config.json without clobbering existing se
 
 - [ ] **Step 2: Chạy test xác nhận fail**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test`
+Run: `npm test`
 Expected: FAIL (`Cannot find module '../scripts/install-customizations.js'`)
 
 - [ ] **Step 3: Tạo bộ `templates/`, `scripts/install-customizations.js` và `README.md`**
@@ -575,6 +575,6 @@ Expected: FAIL (`Cannot find module '../scripts/install-customizations.js'`)
 
 - [ ] **Step 4: Chạy toàn bộ test suite & chạy thử `--dry-run`, sau đó commit**
 
-Run: `npm --prefix /home/hieu/.gemini/antigravity/scratch/deepseek-worker test && node /home/hieu/.gemini/antigravity/scratch/deepseek-worker/scripts/install-customizations.js --dry-run`
+Run: `npm test && node scripts/install-customizations.js --dry-run`
 Expected: Toàn bộ 5 file test PASS (exit code 0), `--dry-run` liệt kê đúng các file dự kiến cập nhật mà không sửa đĩa.
 Commit: `feat(setup): add /handoff skill, project rule templates, and safe installer`
