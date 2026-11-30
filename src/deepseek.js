@@ -375,7 +375,32 @@ function resolvePathsAgainstRoot(paths, rootDir) {
 }
 
 function wrapUntrustedContent(content) {
-  return `<untrusted_file_content>\n${content}\n</untrusted_file_content>`;
+  const safeContent = content.replace(
+    /<(\s*\/?\s*untrusted_file_content\b[^>]*)>/gi,
+    "&lt;$1&gt;"
+  );
+  return `<untrusted_file_content>\n${safeContent}\n</untrusted_file_content>`;
+}
+
+async function assertNotSymbolicLink(paths, outputLabel) {
+  for (const candidatePath of new Set(paths)) {
+    try {
+      const existingStat = await lstat(candidatePath);
+      if (existingStat.isSymbolicLink()) {
+        throw createError(
+          "OUTSIDE_WORKTREE",
+          `Refusing to overwrite symbolic link: ${outputLabel}`
+        );
+      }
+    } catch (err) {
+      if (err?.code === "OUTSIDE_WORKTREE") {
+        throw err;
+      }
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
 }
 
 async function ensurePosixMode(targetPath, mode) {
@@ -705,8 +730,13 @@ export async function generateToFile({
   } = resolveModelAndThinking({ tier, thinking, env });
 
   const envRoots = await parseAllowedReadRoots(env);
-  const { realWorktreeRoot } = await validateWritePath(outputPath, worktreeRoot);
+  const { realWorktreeRoot, resolvedOutputPath: initialResolvedOutputPath } =
+    await validateWritePath(outputPath, worktreeRoot);
   assertWithinAllowedRoots(realWorktreeRoot, envRoots, worktreeRoot);
+  await assertNotSymbolicLink(
+    [resolve(realWorktreeRoot, outputPath), initialResolvedOutputPath],
+    outputPath
+  );
 
   let filesContext = "";
   let inputBytes = 0;
@@ -731,7 +761,13 @@ export async function generateToFile({
       repoPath: realWorktreeRoot,
       includeSymbols: true
     });
-    const mapBytes = Buffer.byteLength(repoMap.mapText, "utf8");
+    let mapText = repoMap.mapText;
+    if (redactSecrets !== false) {
+      const redacted = redactInlineSecrets(mapText);
+      mapText = redacted.text;
+      redactedCount += redacted.redactedCount;
+    }
+    const mapBytes = Buffer.byteLength(mapText, "utf8");
     if (inputBytes + mapBytes > MAX_INPUT_BYTES) {
       throw createError(
         "INPUT_TOO_LARGE",
@@ -739,7 +775,7 @@ export async function generateToFile({
       );
     }
     inputBytes += mapBytes;
-    userParts.push(`Repository map:\n${repoMap.mapText}`);
+    userParts.push(`Repository map:\n${wrapUntrustedContent(mapText)}`);
   }
   if (filesContext.length > 0) {
     userParts.push(`Reference files:\n${wrapUntrustedContent(filesContext)}`);
@@ -775,23 +811,20 @@ export async function generateToFile({
   const durationMs = Date.now() - startedAt;
   const cleaned = stripCodeFences(res.content);
 
-  const { resolvedOutputPath } = await validateWritePath(outputPath, worktreeRoot);
-  try {
-    const existingStat = await lstat(resolvedOutputPath);
-    if (existingStat.isSymbolicLink()) {
-      throw createError(
-        "OUTSIDE_WORKTREE",
-        `Refusing to overwrite symbolic link: ${outputPath}`
-      );
-    }
-  } catch (err) {
-    if (err?.code === "OUTSIDE_WORKTREE") {
-      throw err;
-    }
-    if (err?.code !== "ENOENT") {
-      throw err;
-    }
+  const {
+    realWorktreeRoot: postRealWorktreeRoot,
+    resolvedOutputPath
+  } = await validateWritePath(outputPath, worktreeRoot);
+  if (postRealWorktreeRoot !== realWorktreeRoot) {
+    throw createError(
+      "OUTSIDE_WORKTREE",
+      `worktreeRoot changed during generation: ${worktreeRoot}`
+    );
   }
+  await assertNotSymbolicLink(
+    [resolve(realWorktreeRoot, outputPath), resolvedOutputPath],
+    outputPath
+  );
 
   const parentDir = dirname(resolvedOutputPath);
   await mkdir(parentDir, { recursive: true });
