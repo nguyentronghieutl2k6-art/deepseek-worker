@@ -2,6 +2,7 @@ import { lstat, readlink, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const MAX_INPUT_BYTES = 2_000_000;
+export const MAX_RAW_LOG_BYTES = 50_000_000;
 
 const ALLOWED_ENV_TEMPLATES = new Set([
   ".env.example",
@@ -12,6 +13,9 @@ const ALLOWED_ENV_TEMPLATES = new Set([
 const EXACT_SENSITIVE_NAMES = new Set([
   ".env",
   ".credentials.json",
+  "oauth_creds.json",
+  ".npmrc",
+  ".netrc",
   "id_rsa",
   "id_ed25519"
 ]);
@@ -30,12 +34,38 @@ function createError(code, message, cause) {
   return err;
 }
 
+function normalizePathSegments(filePath) {
+  const rawSegments = filePath.split(/[\\/]+/).filter(Boolean);
+  const isRooted =
+    filePath.startsWith("/") ||
+    filePath.startsWith("\\") ||
+    /^[a-zA-Z]:[\\/]/.test(filePath);
+  const minPopIndex = /^[a-zA-Z]:$/.test(rawSegments[0] || "") ? 1 : 0;
+
+  const segments = [];
+  for (const seg of rawSegments) {
+    if (seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      if (segments.length > minPopIndex && segments[segments.length - 1] !== "..") {
+        segments.pop();
+      } else if (!isRooted) {
+        segments.push("..");
+      }
+      continue;
+    }
+    segments.push(seg);
+  }
+  return segments;
+}
+
 export function isSensitivePath(filePath, { allowMultiAgentBoard = false } = {}) {
   if (typeof filePath !== "string" || filePath.length === 0) {
     return false;
   }
 
-  const segments = filePath.split(/[\\/]+/).filter(Boolean);
+  const segments = normalizePathSegments(filePath);
   if (segments.length === 0) {
     return false;
   }
@@ -67,7 +97,12 @@ export function isSensitivePath(filePath, { allowMultiAgentBoard = false } = {})
   return false;
 }
 
-export async function validateReadPaths(filePaths, maxBytes = MAX_INPUT_BYTES) {
+export async function validateReadPaths(
+  filePaths,
+  maxBytes = MAX_INPUT_BYTES,
+  options = {}
+) {
+  const { perFileMaxBytes } = options || {};
   if (!Array.isArray(filePaths) || filePaths.length === 0) {
     throw createError("EMPTY_PATHS", "At least one file path is required");
   }
@@ -114,6 +149,17 @@ export async function validateReadPaths(filePaths, maxBytes = MAX_INPUT_BYTES) {
 
     if (!st.isFile()) {
       throw createError("NOT_A_FILE", `Path is not a regular file: ${rawPath}`);
+    }
+
+    if (
+      perFileMaxBytes !== undefined &&
+      perFileMaxBytes !== null &&
+      !(st.size <= perFileMaxBytes)
+    ) {
+      throw createError(
+        "INPUT_TOO_LARGE",
+        `File size (${st.size} bytes) exceeds per-file limit (${perFileMaxBytes} bytes): ${rawPath}`
+      );
     }
 
     totalBytes += st.size;

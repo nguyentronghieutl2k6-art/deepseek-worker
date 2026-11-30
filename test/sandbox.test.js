@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   MAX_INPUT_BYTES,
+  MAX_RAW_LOG_BYTES,
   isSensitivePath,
   validateReadPaths,
   validateWritePath
@@ -248,6 +249,56 @@ test("allows reading .git/multi-agent board artifacts while still blocking write
     await assert.rejects(
       () => validateWritePath(boardJson, dir),
       (err) => err.code === "SENSITIVE_PATH"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hardens isSensitivePath against dot-segments and credential files, and exports MAX_RAW_LOG_BYTES", () => {
+  assert.equal(MAX_RAW_LOG_BYTES, 50_000_000);
+
+  for (const sensitive of [
+    "/repo/.env/.",
+    "/repo/.env/./.",
+    "/repo/id_rsa/.",
+    "/repo/sub/../.env",
+    "/repo/oauth_creds.json",
+    "/repo/.npmrc",
+    "/repo/.netrc",
+    "/repo/.npmrc/."
+  ]) {
+    assert.equal(isSensitivePath(sensitive), true, `expected sensitive: ${sensitive}`);
+  }
+
+  assert.equal(
+    isSensitivePath("/repo/.git/multi-agent/../config", { allowMultiAgentBoard: true }),
+    true
+  );
+  assert.equal(
+    isSensitivePath("/repo/.git/multi-agent/board.json/../../HEAD", { allowMultiAgentBoard: true }),
+    true
+  );
+  assert.equal(
+    isSensitivePath("/repo/.git/multi-agent/./board.json", { allowMultiAgentBoard: true }),
+    false
+  );
+});
+
+test("validateReadPaths enforces optional perFileMaxBytes while preserving 2-arg signature", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-perfile-"));
+  try {
+    const f1 = join(dir, "a.log");
+    const f2 = join(dir, "b.log");
+    writeFileSync(f1, "a".repeat(80));
+    writeFileSync(f2, "b".repeat(80));
+
+    const ok = await validateReadPaths([f1, f2], 200, { perFileMaxBytes: 100 });
+    assert.equal(ok.length, 2);
+
+    await assert.rejects(
+      () => validateReadPaths([f1, f2], 200, { perFileMaxBytes: 70 }),
+      (err) => err.code === "INPUT_TOO_LARGE"
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
