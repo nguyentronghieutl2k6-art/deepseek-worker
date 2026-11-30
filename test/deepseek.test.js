@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, truncateSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MAX_INPUT_BYTES, MAX_RAW_LOG_BYTES } from "../src/sandbox.js";
 import {
   analyzeFiles,
   callDeepSeek,
@@ -554,5 +555,105 @@ test("generateToFile attaches Repository map when includeRepoMap is true and rou
     assert.equal(usageRec.model, "deepseek-v4-pro");
   } finally {
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("enforces cumulative MAX_RAW_LOG_BYTES across multiple files and caps constructed messages payload at MAX_INPUT_BYTES", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-limits-"));
+  let fetchCalls = 0;
+  const fakeFetch = async (_url, init) => {
+    fetchCalls += 1;
+    const body = JSON.parse(init.body);
+    return new Response(
+      JSON.stringify({
+        model: body.model,
+        choices: [{ message: { content: "Compressed OK" } }],
+        usage: { prompt_tokens: 40, completion_tokens: 5 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    // 1. Multi-file cumulative raw size > MAX_RAW_LOG_BYTES (30 MB + 30 MB = 60 MB > 50 MB)
+    const part1 = join(dir, "part1.log");
+    const part2 = join(dir, "part2.log");
+    const validHeader = "2026-11-30T10:00:00Z INFO valid log header line\n".repeat(120);
+    writeFileSync(part1, validHeader, "utf8");
+    writeFileSync(part2, validHeader, "utf8");
+    truncateSync(part1, 30_000_000);
+    truncateSync(part2, 30_000_000);
+    assert.ok(30_000_000 < MAX_RAW_LOG_BYTES);
+    assert.ok(60_000_000 > MAX_RAW_LOG_BYTES);
+
+    await assert.rejects(
+      () => analyzeFiles({
+        filePaths: [part1, part2],
+        question: "Check parts",
+        env: { DEEPSEEK_API_KEY: "sk-test-real" },
+        fetchImpl: fakeFetch
+      }),
+      (err) => err.code === "INPUT_TOO_LARGE"
+    );
+    assert.equal(fetchCalls, 0);
+
+    // 2. Borderline file <= MAX_INPUT_BYTES whose constructed messages payload exceeds MAX_INPUT_BYTES
+    const borderlineLog = join(dir, "borderline.log");
+    const line100B = `${"2026-11-30T10:00:01Z INFO worker heartbeat ok status=200 req=100000".padEnd(99, "x")}\n`;
+    assert.equal(Buffer.byteLength(line100B, "utf8"), 100);
+    writeFileSync(borderlineLog, line100B.repeat(19_995), "utf8"); // 1,999,500 bytes <= 2,000,000
+    const longQuestion = "Q".repeat(1_000); // pushes messages content > 2,000,000 bytes
+
+    await assert.rejects(
+      () => analyzeFiles({
+        filePaths: [borderlineLog],
+        question: longQuestion,
+        compressLogs: false,
+        env: { DEEPSEEK_API_KEY: "sk-test-real" },
+        fetchImpl: fakeFetch
+      }),
+      (err) => err.code === "INPUT_TOO_LARGE"
+    );
+    assert.equal(fetchCalls, 0);
+
+    // With compressLogs omitted, uncompressed messages > MAX_INPUT_BYTES triggers auto-compression
+    const autoCompRes = await analyzeFiles({
+      filePaths: [borderlineLog],
+      question: longQuestion,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(autoCompRes.compressed, true);
+
+    // Oversized question (> MAX_INPUT_BYTES) still fails even after compression
+    const tinyLog = join(dir, "tiny.log");
+    writeFileSync(tinyLog, "INFO tiny\n", "utf8");
+    await assert.rejects(
+      () => analyzeFiles({
+        filePaths: [tinyLog],
+        question: "Q".repeat(MAX_INPUT_BYTES + 100),
+        env: { DEEPSEEK_API_KEY: "sk-test-real" },
+        fetchImpl: fakeFetch
+      }),
+      (err) => err.code === "INPUT_TOO_LARGE"
+    );
+    assert.equal(fetchCalls, 1);
+
+    // 3. generateToFile rejects constructed messages payload > MAX_INPUT_BYTES
+    await assert.rejects(
+      () => generateToFile({
+        inputPaths: [borderlineLog],
+        outputPath: "out/gen.js",
+        instruction: "I".repeat(1_000),
+        worktreeRoot: dir,
+        env: { DEEPSEEK_API_KEY: "sk-test-real" },
+        fetchImpl: fakeFetch
+      }),
+      (err) => err.code === "INPUT_TOO_LARGE"
+    );
+    assert.equal(fetchCalls, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

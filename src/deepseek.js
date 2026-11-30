@@ -293,6 +293,16 @@ function countLines(text) {
   return withoutTrailingNewline.split(/\r?\n/).length;
 }
 
+function measureMessagesBytes(messages) {
+  let total = 0;
+  for (const msg of messages) {
+    if (typeof msg?.content === "string") {
+      total += Buffer.byteLength(msg.content, "utf8");
+    }
+  }
+  return total;
+}
+
 function resolveMaxSummaryLines(maxLines, fallback = DEFAULT_MAX_SUMMARY_LINES) {
   if (typeof maxLines !== "number" || !Number.isFinite(maxLines) || maxLines <= 0) {
     return fallback;
@@ -387,17 +397,26 @@ export async function analyzeFiles({
     tier: effectiveTier
   } = resolveModelAndThinking({ tier, thinking, preset, env });
 
-  const validated = await validateReadPaths(filePaths, Infinity, {
+  const validated = await validateReadPaths(filePaths, MAX_RAW_LOG_BYTES, {
     perFileMaxBytes: MAX_RAW_LOG_BYTES
   });
   const rawInputBytes = validated.reduce((sum, item) => sum + item.size, 0);
-  const shouldCompress =
+
+  const defaultMaxLines =
+    preset === "qa_audit" ? DEFAULT_QA_AUDIT_MAX_LINES : DEFAULT_MAX_SUMMARY_LINES;
+  const effectiveMaxLines = resolveMaxSummaryLines(maxLines, defaultMaxLines);
+  const systemPrompt = PRESET_PROMPTS[preset](effectiveMaxLines);
+  const questionText = question ?? "";
+
+  let shouldCompress =
     compressLogs === true ||
     (compressLogs !== false &&
       (preset === "log_root_cause" || rawInputBytes > MAX_INPUT_BYTES));
 
   let filesContext;
   let inputBytes;
+  let messages;
+
   if (!shouldCompress) {
     if (rawInputBytes > MAX_INPUT_BYTES) {
       throw createError(
@@ -406,8 +425,25 @@ export async function analyzeFiles({
       );
     }
     filesContext = await buildFilesContext(validated);
-    inputBytes = rawInputBytes;
-  } else {
+    messages = [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: `Question:\n${questionText}\n\nFiles:\n${filesContext}` }
+    ];
+    const uncompressedPayloadBytes = measureMessagesBytes(messages);
+    if (uncompressedPayloadBytes > MAX_INPUT_BYTES) {
+      if (compressLogs === false) {
+        throw createError(
+          "INPUT_TOO_LARGE",
+          `Total prompt payload (${uncompressedPayloadBytes} bytes) exceeds limit (${MAX_INPUT_BYTES} bytes)`
+        );
+      }
+      shouldCompress = true;
+    } else {
+      inputBytes = rawInputBytes;
+    }
+  }
+
+  if (shouldCompress) {
     const perFileMaxOutputBytes = Math.floor(COMPRESSED_BUDGET_BYTES / validated.length);
     const sections = [];
     let totalCompressedBytes = 0;
@@ -422,30 +458,19 @@ export async function analyzeFiles({
       );
     }
     filesContext = sections.join("\n\n");
-    const combinedBytes = Buffer.byteLength(filesContext, "utf8");
-    if (combinedBytes > MAX_INPUT_BYTES) {
+    messages = [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: `Question:\n${questionText}\n\nFiles:\n${filesContext}` }
+    ];
+    const compressedPayloadBytes = measureMessagesBytes(messages);
+    if (compressedPayloadBytes > MAX_INPUT_BYTES) {
       throw createError(
         "INPUT_TOO_LARGE",
-        `Compressed input size (${combinedBytes} bytes) exceeds limit (${MAX_INPUT_BYTES} bytes)`
+        `Total prompt payload (${compressedPayloadBytes} bytes) exceeds limit (${MAX_INPUT_BYTES} bytes)`
       );
     }
     inputBytes = totalCompressedBytes;
   }
-
-  const defaultMaxLines =
-    preset === "qa_audit" ? DEFAULT_QA_AUDIT_MAX_LINES : DEFAULT_MAX_SUMMARY_LINES;
-  const effectiveMaxLines = resolveMaxSummaryLines(maxLines, defaultMaxLines);
-
-  const messages = [
-    {
-      role: "system",
-      content: PRESET_PROMPTS[preset](effectiveMaxLines)
-    },
-    {
-      role: "user",
-      content: `Question:\n${question ?? ""}\n\nFiles:\n${filesContext}`
-    }
-  ];
 
   const startedAt = Date.now();
   const res = await callDeepSeek({
@@ -565,6 +590,14 @@ export async function generateToFile({
       content: userParts.join("\n\n")
     }
   ];
+
+  const payloadBytes = measureMessagesBytes(messages);
+  if (payloadBytes > MAX_INPUT_BYTES) {
+    throw createError(
+      "INPUT_TOO_LARGE",
+      `Total prompt payload (${payloadBytes} bytes) exceeds limit (${MAX_INPUT_BYTES} bytes)`
+    );
+  }
 
   const startedAt = Date.now();
   const res = await callDeepSeek({
