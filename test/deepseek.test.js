@@ -9,6 +9,7 @@ import {
   callDeepSeek,
   capLines,
   generateToFile,
+  resolveModelAndThinking,
   stripCodeFences
 } from "../src/deepseek.js";
 
@@ -370,6 +371,187 @@ test("analyzeFiles supports custom maxLines (capped at 150) and appends usage te
     assert.equal(lines[2].tool, "deepseek_generate_to_file");
     assert.equal(lines[2].promptTokens, 300);
     assert.equal(lines[2].outputBytes > 0, true);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("resolveModelAndThinking routes fast/deep tiers, presets, overrides, and rejects invalid tier/preset", async () => {
+  assert.deepEqual(resolveModelAndThinking({ env: {} }), {
+    model: "deepseek-flash",
+    thinking: false,
+    tier: "fast"
+  });
+  assert.deepEqual(resolveModelAndThinking({ tier: "deep", env: {} }), {
+    model: "deepseek-v4-pro",
+    thinking: true,
+    tier: "deep"
+  });
+  assert.deepEqual(
+    resolveModelAndThinking({ tier: "deep", env: { DEEPSEEK_PRO_MODEL: "deepseek-r2-pro" } }),
+    { model: "deepseek-r2-pro", thinking: true, tier: "deep" }
+  );
+  assert.deepEqual(resolveModelAndThinking({ preset: "qa_audit", env: {} }), {
+    model: "deepseek-v4-pro",
+    thinking: true,
+    tier: "deep"
+  });
+  assert.deepEqual(
+    resolveModelAndThinking({ preset: "qa_audit", tier: "fast", thinking: false, env: {} }),
+    { model: "deepseek-flash", thinking: false, tier: "fast" }
+  );
+  assert.deepEqual(
+    resolveModelAndThinking({ preset: "qa_audit", thinking: false, env: {} }),
+    { model: "deepseek-v4-pro", thinking: false, tier: "deep" }
+  );
+  assert.throws(() => resolveModelAndThinking({ tier: "ultra" }), (err) => err.code === "INVALID_TIER");
+
+  const dir = mkdtempSync(join(tmpdir(), "ds-qa-"));
+  const src = join(dir, "db.js");
+  writeFileSync(src, "export const query = (sql) => sql;\n");
+  try {
+    let body;
+    const sixtyLines = Array.from({ length: 60 }, (_, i) => `db.js:${i + 1} | low | note`).join("\n");
+    const res = await analyzeFiles({
+      filePaths: [src],
+      question: "Audit security",
+      preset: "qa_audit",
+      env: { DEEPSEEK_API_KEY: "sk-test-real", DEEPSEEK_MODEL: "deepseek-flash" },
+      fetchImpl: async (_url, init) => {
+        body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({ model: body.model, choices: [{ message: { content: sixtyLines } }], usage: {} }),
+          { status: 200 }
+        );
+      }
+    });
+    assert.equal(body.model, "deepseek-v4-pro");
+    assert.deepEqual(body.thinking, { type: "enabled" });
+    assert.match(body.messages[0].content, /file:line \| severity \| issue/);
+    assert.equal(res.maxLines, 80);
+    assert.equal(res.summary.split("\n").length, 60);
+
+    await assert.rejects(
+      () => analyzeFiles({ filePaths: [src], question: "?", preset: "unknown", env: { DEEPSEEK_API_KEY: "sk-test-real" } }),
+      (err) => err.code === "INVALID_PRESET"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("analyzeFiles auto-compresses >2MB repeated logs, supports log_root_cause preset, and records rawInputBytes in usage.jsonl", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "ds-autocomp-"));
+  execFileSync("git", ["init", "-b", "main", repo]);
+  const bigLog = join(repo, "server.log");
+  const repeated = Array.from(
+    { length: 25_000 },
+    (_, i) => `2026-11-30T10:00:${String(i % 60).padStart(2, "0")}Z [service=payment-gateway] INFO req=${100000 + i} worker heartbeat healthy status=200 latency=12ms`
+  );
+  repeated.push("2026-11-30T10:05:00Z ERROR Fatal connection reset by peer");
+  repeated.push("    at Socket.onError (/srv/net.js:77:9)");
+  writeFileSync(bigLog, `${repeated.join("\n")}\n`, "utf8");
+
+  let sentBody;
+  const fakeFetch = async (_url, init) => {
+    sentBody = JSON.parse(init.body);
+    return new Response(
+      JSON.stringify({
+        model: sentBody.model,
+        choices: [{ message: { content: "Root cause: peer reset at /srv/net.js:77" } }],
+        usage: { prompt_tokens: 120, completion_tokens: 15 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    await assert.rejects(
+      () => analyzeFiles({
+        filePaths: [bigLog],
+        question: "Why failed?",
+        compressLogs: false,
+        env: { DEEPSEEK_API_KEY: "sk-test-real" },
+        fetchImpl: fakeFetch
+      }),
+      (err) => err.code === "INPUT_TOO_LARGE"
+    );
+
+    const res = await analyzeFiles({
+      filePaths: [bigLog],
+      question: "Why failed?",
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.match(res.summary, /Root cause/);
+    assert.ok(Buffer.byteLength(JSON.stringify(sentBody.messages), "utf8") < 50_000);
+    assert.match(sentBody.messages[1].content, /\(compressed 25002->3 lines\)/);
+    assert.match(sentBody.messages[1].content, /\[×25000\]/);
+
+    const usageLines = readFileSync(join(repo, ".git", "multi-agent", "usage.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.equal(usageLines.length, 1);
+    assert.ok(usageLines[0].rawInputBytes > 2_500_000);
+    assert.ok(usageLines[0].inputBytes < 50_000);
+    assert.equal(usageLines[0].compressed, true);
+    assert.equal(usageLines[0].tier, "fast");
+    assert.equal(usageLines[0].preset, "general");
+
+    const smallLog = join(repo, "small.log");
+    writeFileSync(smallLog, "2026-11-30T10:00:01Z INFO ok req=1\n2026-11-30T10:00:02Z INFO ok req=2\n", "utf8");
+    await analyzeFiles({
+      filePaths: [smallLog],
+      question: "Check small log",
+      preset: "log_root_cause",
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.match(sentBody.messages[1].content, /\(compressed 2->1 lines\)/);
+    assert.match(sentBody.messages[1].content, /\[×2\]/);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("generateToFile attaches Repository map when includeRepoMap is true and routes tier deep", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "ds-repomap-gen-"));
+  execFileSync("git", ["init", "-b", "main", repo]);
+  writeFileSync(join(repo, "math.js"), "export function computeTotal(items) {\n  return items.length;\n}\n");
+
+  let capturedBody;
+  const fakeFetch = async (_url, init) => {
+    capturedBody = JSON.parse(init.body);
+    return new Response(
+      JSON.stringify({
+        model: capturedBody.model,
+        choices: [{ message: { content: "export const total = computeTotal([1, 2]);\n" } }],
+        usage: { prompt_tokens: 80, completion_tokens: 12 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const res = await generateToFile({
+      inputPaths: [],
+      outputPath: "out/use-math.js",
+      instruction: "Use computeTotal",
+      worktreeRoot: repo,
+      tier: "deep",
+      includeRepoMap: true,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(capturedBody.model, "deepseek-v4-pro");
+    assert.deepEqual(capturedBody.thinking, { type: "enabled" });
+    assert.match(capturedBody.messages[1].content, /Repository map:\nmath\.js\n  export function computeTotal\(items\)/);
+    assert.equal(res.model, "deepseek-v4-pro");
+
+    const usageRec = JSON.parse(readFileSync(join(repo, ".git", "multi-agent", "usage.jsonl"), "utf8").trim());
+    assert.equal(usageRec.tier, "deep");
+    assert.equal(usageRec.model, "deepseek-v4-pro");
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

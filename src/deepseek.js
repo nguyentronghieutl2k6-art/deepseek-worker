@@ -1,13 +1,35 @@
 import { appendFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { resolveGitCommonDir } from "./board.js";
-import { isSensitivePath, validateReadPaths, validateWritePath } from "./sandbox.js";
+import { compressLogStream } from "./log-compress.js";
+import { buildRepoMap } from "./repo-map.js";
+import {
+  MAX_INPUT_BYTES,
+  MAX_RAW_LOG_BYTES,
+  isSensitivePath,
+  validateReadPaths,
+  validateWritePath
+} from "./sandbox.js";
 
 const DEFAULT_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_MODEL = "deepseek-flash";
+const DEFAULT_PRO_MODEL = "deepseek-v4-pro";
 const DEFAULT_MAX_SUMMARY_LINES = 30;
+const DEFAULT_QA_AUDIT_MAX_LINES = 80;
 const MAX_SUMMARY_LINES_CEILING = 150;
 const DEFAULT_TIMEOUT_MS = 120_000;
+const COMPRESSED_BUDGET_BYTES = 1_600_000;
+
+const VALID_TIERS = new Set(["fast", "deep"]);
+
+export const PRESET_PROMPTS = {
+  general: (maxLines) =>
+    `You are a concise technical analyst. Analyze the provided files and answer the question accurately in at most ${maxLines} lines. Cite concrete file names and line details when relevant.`,
+  qa_audit: (maxLines) =>
+    `You are a senior security and QA auditor. Audit the provided files against this checklist: SQL injection (SQLi), command injection, path traversal, race conditions, unhandled errors, and resource leaks. Report concrete findings in a markdown table with columns \`file:line | severity | issue\` in at most ${maxLines} lines.`,
+  log_root_cause: (maxLines) =>
+    `You are a production incident root-cause analyst. Analyze the provided logs (where \`[×N]\` denotes deduplicated repeated lines), pinpoint the root cause, failure timeline, and actionable fix in at most ${maxLines} lines. Cite concrete file names, timestamps, and error lines.`
+};
 
 const PLACEHOLDER_KEY_PATTERNS = [
   /^your[_-]/i,
@@ -113,8 +135,50 @@ export function capLines(text, maxLines = DEFAULT_MAX_SUMMARY_LINES) {
   return kept.join("\n");
 }
 
+export function resolveModelAndThinking({
+  tier,
+  thinking,
+  preset,
+  env = process.env
+} = {}) {
+  if (tier !== undefined && tier !== null) {
+    if (typeof tier !== "string" || !VALID_TIERS.has(tier)) {
+      throw createError(
+        "INVALID_TIER",
+        `Invalid tier "${String(tier)}". Expected "fast" or "deep".`
+      );
+    }
+  }
+
+  const effectiveTier =
+    tier === "fast" || tier === "deep"
+      ? tier
+      : preset === "qa_audit"
+        ? "deep"
+        : "fast";
+
+  const effectiveModel =
+    effectiveTier === "deep"
+      ? typeof env?.DEEPSEEK_PRO_MODEL === "string" && env.DEEPSEEK_PRO_MODEL.trim().length > 0
+        ? env.DEEPSEEK_PRO_MODEL.trim()
+        : DEFAULT_PRO_MODEL
+      : typeof env?.DEEPSEEK_MODEL === "string" && env.DEEPSEEK_MODEL.trim().length > 0
+        ? env.DEEPSEEK_MODEL.trim()
+        : DEFAULT_MODEL;
+
+  const effectiveThinking =
+    typeof thinking === "boolean" ? thinking : effectiveTier === "deep";
+
+  return {
+    model: effectiveModel,
+    thinking: effectiveThinking,
+    tier: effectiveTier
+  };
+}
+
 export async function callDeepSeek({
   messages,
+  model,
   thinking = false,
   env = process.env,
   fetchImpl = globalThis.fetch,
@@ -132,10 +196,12 @@ export async function callDeepSeek({
       : DEFAULT_BASE_URL;
   const endpoint = `${rawBaseUrl.replace(/\/+$/, "")}/chat/completions`;
 
-  const model =
-    typeof env?.DEEPSEEK_MODEL === "string" && env.DEEPSEEK_MODEL.trim().length > 0
-      ? env.DEEPSEEK_MODEL.trim()
-      : DEFAULT_MODEL;
+  const resolvedModel =
+    typeof model === "string" && model.trim().length > 0
+      ? model.trim()
+      : typeof env?.DEEPSEEK_MODEL === "string" && env.DEEPSEEK_MODEL.trim().length > 0
+        ? env.DEEPSEEK_MODEL.trim()
+        : DEFAULT_MODEL;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -149,7 +215,7 @@ export async function callDeepSeek({
         Authorization: `Bearer ${apiKey}`
       },
       body: JSON.stringify({
-        model,
+        model: resolvedModel,
         messages,
         thinking: thinking ? { type: "enabled" } : { type: "disabled" }
       }),
@@ -201,7 +267,7 @@ export async function callDeepSeek({
 
   return {
     content,
-    model: typeof data?.model === "string" && data.model.length > 0 ? data.model : model,
+    model: typeof data?.model === "string" && data.model.length > 0 ? data.model : resolvedModel,
     usage: data?.usage && typeof data.usage === "object" ? data.usage : {}
   };
 }
@@ -227,9 +293,9 @@ function countLines(text) {
   return withoutTrailingNewline.split(/\r?\n/).length;
 }
 
-function resolveMaxSummaryLines(maxLines) {
+function resolveMaxSummaryLines(maxLines, fallback = DEFAULT_MAX_SUMMARY_LINES) {
   if (typeof maxLines !== "number" || !Number.isFinite(maxLines) || maxLines <= 0) {
-    return DEFAULT_MAX_SUMMARY_LINES;
+    return fallback;
   }
   return Math.min(Math.max(1, Math.floor(maxLines)), MAX_SUMMARY_LINES_CEILING);
 }
@@ -253,7 +319,19 @@ async function appendUsageLog(repoHintPath, record, env = process.env) {
   }
 }
 
-function buildUsageRecord({ tool, model, thinking, durationMs, inputBytes, outputBytes, usage }) {
+function buildUsageRecord({
+  tool,
+  model,
+  tier,
+  preset,
+  thinking,
+  compressed,
+  durationMs,
+  rawInputBytes,
+  inputBytes,
+  outputBytes,
+  usage
+}) {
   const promptTokens = typeof usage?.prompt_tokens === "number" ? usage.prompt_tokens : 0;
   const completionTokens = typeof usage?.completion_tokens === "number" ? usage.completion_tokens : 0;
   const cachedTokens =
@@ -270,8 +348,12 @@ function buildUsageRecord({ tool, model, thinking, durationMs, inputBytes, outpu
     ts: new Date().toISOString(),
     tool,
     model,
+    ...(typeof tier === "string" ? { tier } : {}),
+    ...(typeof preset === "string" ? { preset } : {}),
     thinking: Boolean(thinking),
+    ...(typeof compressed === "boolean" ? { compressed } : {}),
     durationMs,
+    ...(typeof rawInputBytes === "number" ? { rawInputBytes } : {}),
     inputBytes,
     ...(typeof outputBytes === "number" ? { outputBytes } : {}),
     promptTokens,
@@ -284,20 +366,80 @@ function buildUsageRecord({ tool, model, thinking, durationMs, inputBytes, outpu
 export async function analyzeFiles({
   filePaths,
   question,
-  thinking = false,
-  maxLines = DEFAULT_MAX_SUMMARY_LINES,
+  preset = "general",
+  tier,
+  thinking,
+  compressLogs,
+  maxLines,
   env = process.env,
   fetchImpl = globalThis.fetch
 } = {}) {
-  const validated = await validateReadPaths(filePaths);
-  const filesContext = await buildFilesContext(validated);
-  const inputBytes = validated.reduce((sum, item) => sum + item.size, 0);
-  const effectiveMaxLines = resolveMaxSummaryLines(maxLines);
+  if (typeof preset !== "string" || !Object.hasOwn(PRESET_PROMPTS, preset)) {
+    throw createError(
+      "INVALID_PRESET",
+      `Invalid preset "${String(preset)}". Expected "general", "qa_audit", or "log_root_cause".`
+    );
+  }
+
+  const {
+    model: targetModel,
+    thinking: effectiveThinking,
+    tier: effectiveTier
+  } = resolveModelAndThinking({ tier, thinking, preset, env });
+
+  const validated = await validateReadPaths(filePaths, Infinity, {
+    perFileMaxBytes: MAX_RAW_LOG_BYTES
+  });
+  const rawInputBytes = validated.reduce((sum, item) => sum + item.size, 0);
+  const shouldCompress =
+    compressLogs === true ||
+    (compressLogs !== false &&
+      (preset === "log_root_cause" || rawInputBytes > MAX_INPUT_BYTES));
+
+  let filesContext;
+  let inputBytes;
+  if (!shouldCompress) {
+    if (rawInputBytes > MAX_INPUT_BYTES) {
+      throw createError(
+        "INPUT_TOO_LARGE",
+        `Total input size (${rawInputBytes} bytes) exceeds limit (${MAX_INPUT_BYTES} bytes)`
+      );
+    }
+    filesContext = await buildFilesContext(validated);
+    inputBytes = rawInputBytes;
+  } else {
+    const perFileMaxOutputBytes = Math.floor(COMPRESSED_BUDGET_BYTES / validated.length);
+    const sections = [];
+    let totalCompressedBytes = 0;
+    for (const entry of validated) {
+      const comp = await compressLogStream(entry.realPath, {
+        maxOutputBytes: perFileMaxOutputBytes,
+        maxRawBytes: MAX_RAW_LOG_BYTES
+      });
+      totalCompressedBytes += comp.compressedBytes;
+      sections.push(
+        `--- FILE: ${entry.requestedPath} (compressed ${comp.totalLines}->${comp.keptLines} lines) ---\n${comp.compressedText}`
+      );
+    }
+    filesContext = sections.join("\n\n");
+    const combinedBytes = Buffer.byteLength(filesContext, "utf8");
+    if (combinedBytes > MAX_INPUT_BYTES) {
+      throw createError(
+        "INPUT_TOO_LARGE",
+        `Compressed input size (${combinedBytes} bytes) exceeds limit (${MAX_INPUT_BYTES} bytes)`
+      );
+    }
+    inputBytes = totalCompressedBytes;
+  }
+
+  const defaultMaxLines =
+    preset === "qa_audit" ? DEFAULT_QA_AUDIT_MAX_LINES : DEFAULT_MAX_SUMMARY_LINES;
+  const effectiveMaxLines = resolveMaxSummaryLines(maxLines, defaultMaxLines);
 
   const messages = [
     {
       role: "system",
-      content: `You are a concise technical analyst. Analyze the provided files and answer the question accurately in at most ${effectiveMaxLines} lines. Cite concrete file names and line details when relevant.`
+      content: PRESET_PROMPTS[preset](effectiveMaxLines)
     },
     {
       role: "user",
@@ -306,7 +448,13 @@ export async function analyzeFiles({
   ];
 
   const startedAt = Date.now();
-  const res = await callDeepSeek({ messages, thinking, env, fetchImpl });
+  const res = await callDeepSeek({
+    messages,
+    model: targetModel,
+    thinking: effectiveThinking,
+    env,
+    fetchImpl
+  });
   const durationMs = Date.now() - startedAt;
 
   await appendUsageLog(
@@ -314,8 +462,12 @@ export async function analyzeFiles({
     buildUsageRecord({
       tool: "deepseek_analyze_files",
       model: res.model,
-      thinking,
+      tier: effectiveTier,
+      preset,
+      thinking: effectiveThinking,
+      compressed: shouldCompress,
       durationMs,
+      rawInputBytes,
       inputBytes,
       usage: res.usage
     }),
@@ -327,6 +479,11 @@ export async function analyzeFiles({
     maxLines: effectiveMaxLines,
     durationMs,
     model: res.model,
+    tier: effectiveTier,
+    preset,
+    compressed: shouldCompress,
+    rawInputBytes,
+    inputBytes,
     filesRead: validated.map((item) => item.realPath),
     usage: res.usage
   };
@@ -337,13 +494,21 @@ export async function generateToFile({
   outputPath,
   instruction,
   worktreeRoot,
-  thinking = false,
+  tier,
+  thinking,
+  includeRepoMap = false,
   env = process.env,
   fetchImpl = globalThis.fetch
 } = {}) {
   if (!Array.isArray(inputPaths)) {
     throw createError("EMPTY_PATHS", "inputPaths must be an array");
   }
+
+  const {
+    model: targetModel,
+    thinking: effectiveThinking,
+    tier: effectiveTier
+  } = resolveModelAndThinking({ tier, thinking, env });
 
   const { realWorktreeRoot } = await validateWritePath(outputPath, worktreeRoot);
 
@@ -370,6 +535,21 @@ export async function generateToFile({
     `Target output file: ${outputPath}`,
     `Instruction:\n${instruction ?? ""}`
   ];
+  if (includeRepoMap === true) {
+    const repoMap = await buildRepoMap({
+      repoPath: realWorktreeRoot,
+      includeSymbols: true
+    });
+    const mapBytes = Buffer.byteLength(repoMap.mapText, "utf8");
+    if (inputBytes + mapBytes > MAX_INPUT_BYTES) {
+      throw createError(
+        "INPUT_TOO_LARGE",
+        `Combined reference files and repository map (${inputBytes + mapBytes} bytes) exceed limit (${MAX_INPUT_BYTES} bytes)`
+      );
+    }
+    inputBytes += mapBytes;
+    userParts.push(`Repository map:\n${repoMap.mapText}`);
+  }
   if (filesContext.length > 0) {
     userParts.push(`Reference files:\n${filesContext}`);
   }
@@ -387,7 +567,13 @@ export async function generateToFile({
   ];
 
   const startedAt = Date.now();
-  const res = await callDeepSeek({ messages, thinking, env, fetchImpl });
+  const res = await callDeepSeek({
+    messages,
+    model: targetModel,
+    thinking: effectiveThinking,
+    env,
+    fetchImpl
+  });
   const durationMs = Date.now() - startedAt;
   const cleaned = stripCodeFences(res.content);
 
@@ -415,7 +601,8 @@ export async function generateToFile({
     buildUsageRecord({
       tool: "deepseek_generate_to_file",
       model: res.model,
-      thinking,
+      tier: effectiveTier,
+      thinking: effectiveThinking,
       durationMs,
       inputBytes,
       outputBytes: byteCount,
@@ -430,6 +617,7 @@ export async function generateToFile({
     byteCount,
     durationMs,
     model: res.model,
+    tier: effectiveTier,
     usage: res.usage
   };
 }
