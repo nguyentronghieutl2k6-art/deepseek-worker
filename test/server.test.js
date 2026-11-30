@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,7 +30,7 @@ test("exposes all 5 spec tools over MCP protocol and handles round-trip calls & 
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
   try {
-    assert.equal(client.getServerVersion()?.version, "2.2.0");
+    assert.equal(client.getServerVersion()?.version, "2.3.0");
 
     const { tools } = await client.listTools();
     assert.deepEqual(
@@ -41,11 +41,11 @@ test("exposes all 5 spec tools over MCP protocol and handles round-trip calls & 
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
     assert.deepEqual(
       Object.keys(byName.deepseek_analyze_files.inputSchema.properties).sort(),
-      ["compress_logs", "file_paths", "max_lines", "preset", "question", "thinking", "tier"]
+      ["compress_logs", "file_paths", "max_lines", "preset", "question", "redact_secrets", "thinking", "tier", "worktree_root"]
     );
     assert.deepEqual(
       Object.keys(byName.deepseek_generate_to_file.inputSchema.properties).sort(),
-      ["include_repo_map", "input_paths", "instruction", "output_path", "thinking", "tier", "worktree_root"]
+      ["include_repo_map", "input_paths", "instruction", "output_path", "redact_secrets", "thinking", "tier", "worktree_root"]
     );
     assert.deepEqual(
       Object.keys(byName.read_board.inputSchema.properties).sort(),
@@ -94,7 +94,10 @@ test("exposes all 5 spec tools over MCP protocol and handles round-trip calls & 
       arguments: { file_paths: [join(repo, "sample.log")], question: "Summarize warnings", max_lines: 60 }
     });
     assert.match(analyzeRes.content[0].text, /1 warning found/);
-    assert.match(analyzeRes.content[0].text, /\[usage: model=deepseek-flash in=10 out=8 time=\d+ms\]/);
+    assert.match(
+      analyzeRes.content[0].text,
+      /\[usage: model=deepseek-flash in=10 out=8 time=\d+ms \| source=untrusted_file_data\]/
+    );
 
     const errRes = await client.callTool({
       name: "deepseek_analyze_files",
@@ -259,7 +262,10 @@ test("caps deepseek_analyze_files MCP output at 30 lines and surfaces MISSING_AP
     const outputLines = text.split("\n");
     assert.equal(outputLines.length, 30);
     assert.equal(outputLines[28], "... [truncated to 30 lines]");
-    assert.match(outputLines[29], /^\[usage: model=deepseek-flash in=10 out=50 time=\d+ms\]$/);
+    assert.match(
+      outputLines[29],
+      /^\[usage: model=deepseek-flash in=10 out=50 time=\d+ms \| source=untrusted_file_data\]$/
+    );
 
     const missingKeyRes = await noKeyClient.callTool({
       name: "deepseek_analyze_files",
@@ -328,7 +334,10 @@ test("routes qa_audit to deepseek-v4-pro, preserves 30-line markdown table witho
     assert.equal(lines.length, 31);
     assert.equal(lines[29], "| src/app.js:28 | medium | Finding 28 |");
     assert.equal(lines[29].includes("[usage:"), false);
-    assert.match(lines[30], /^\[usage: model=deepseek-v4-pro in=35 out=90 time=\d+ms\]$/);
+    assert.match(
+      lines[30],
+      /^\[usage: model=deepseek-v4-pro in=35 out=90 time=\d+ms \| source=untrusted_file_data\]$/
+    );
 
     const logFile = join(repo, "dup.log");
     const dupLines = Array.from({ length: 20 }, (_, i) => `2026-11-30T08:00:${String(i).padStart(2, "0")}Z INFO ping`).join("\n");
@@ -444,7 +453,7 @@ test("cli entrypoint src/index.js speaks clean MCP JSON-RPC over stdio", async (
 
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion()?.version, "2.2.0");
+    assert.equal(client.getServerVersion()?.version, "2.3.0");
 
     const { tools } = await client.listTools();
     assert.deepEqual(
@@ -455,11 +464,11 @@ test("cli entrypoint src/index.js speaks clean MCP JSON-RPC over stdio", async (
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
     assert.deepEqual(
       Object.keys(byName.deepseek_analyze_files.inputSchema.properties).sort(),
-      ["compress_logs", "file_paths", "max_lines", "preset", "question", "thinking", "tier"]
+      ["compress_logs", "file_paths", "max_lines", "preset", "question", "redact_secrets", "thinking", "tier", "worktree_root"]
     );
     assert.deepEqual(
       Object.keys(byName.deepseek_generate_to_file.inputSchema.properties).sort(),
-      ["include_repo_map", "input_paths", "instruction", "output_path", "thinking", "tier", "worktree_root"]
+      ["include_repo_map", "input_paths", "instruction", "output_path", "redact_secrets", "thinking", "tier", "worktree_root"]
     );
     assert.deepEqual(
       Object.keys(byName.read_board.inputSchema.properties).sort(),
@@ -483,5 +492,142 @@ test("cli entrypoint src/index.js speaks clean MCP JSON-RPC over stdio", async (
   } finally {
     await client.close();
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("forwards v2.3 worktree_root/redact_secrets, reports redacted count in footer, and enforces DEEPSEEK_ALLOWED_READ_ROOTS on repo_map", async () => {
+  const allowedDir = mkdtempSync(join(tmpdir(), "ds-mcp-v23-allow-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "ds-mcp-v23-out-"));
+  mkdirSync(join(allowedDir, "sub"), { recursive: true });
+  writeFileSync(join(allowedDir, "sub", "index.js"), "export function ok() { return true; }\n");
+  writeFileSync(join(outsideDir, "secret.js"), "export const nope = 1;\n");
+  symlinkSync(outsideDir, join(allowedDir, "escape-link"));
+
+  const fakeApiKey = "sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2";
+  const fakeAwsKey = "AKIA" + "0123456789ABCDEF";
+  writeFileSync(
+    join(allowedDir, "app.log"),
+    `INFO token=${fakeApiKey}\nWARN aws=${fakeAwsKey}\n`
+  );
+
+  const capturedBodies = [];
+  const fakeFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    capturedBodies.push(body);
+    if (body.messages[0].content.includes("file generation worker")) {
+      return new Response(JSON.stringify({
+        model: "deepseek-flash",
+        choices: [{ message: { content: "export const v = 1;\n" } }],
+        usage: { prompt_tokens: 12, completion_tokens: 6 }
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      model: "deepseek-flash",
+      choices: [{ message: { content: "Analyzed log cleanly." } }],
+      usage: { prompt_tokens: 15, completion_tokens: 5 }
+    }), { status: 200 });
+  };
+
+  const server = createMcpServer({
+    env: {
+      DEEPSEEK_API_KEY: "sk-ok",
+      DEEPSEEK_ALLOWED_READ_ROOTS: allowedDir
+    },
+    fetchImpl: fakeFetch
+  });
+  const client = new Client({ name: "v23-client", version: "1.0.0" });
+  const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(sTransport), client.connect(cTransport)]);
+
+  try {
+    // 1. analyze with worktree_root + default redact_secrets=true -> redacted=2 in footer
+    const redactedRes = await client.callTool({
+      name: "deepseek_analyze_files",
+      arguments: {
+        file_paths: ["app.log"],
+        worktree_root: allowedDir,
+        question: "Summarize"
+      }
+    });
+    assert.equal(redactedRes.isError, undefined);
+    assert.match(
+      redactedRes.content[0].text,
+      /\[usage: model=deepseek-flash in=15 out=5 time=\d+ms \| redacted=2 \| source=untrusted_file_data\]/
+    );
+    assert.equal(capturedBodies[0].messages[1].content.includes(fakeApiKey), false);
+    assert.equal(capturedBodies[0].messages[1].content.includes(fakeAwsKey), false);
+
+    // 2. analyze with redact_secrets=false -> omits redacted= segment
+    const unredactedRes = await client.callTool({
+      name: "deepseek_analyze_files",
+      arguments: {
+        file_paths: ["app.log"],
+        worktree_root: allowedDir,
+        redact_secrets: false,
+        question: "Summarize raw"
+      }
+    });
+    assert.equal(unredactedRes.isError, undefined);
+    assert.doesNotMatch(unredactedRes.content[0].text, /redacted=/);
+    assert.match(
+      unredactedRes.content[0].text,
+      /\[usage: model=deepseek-flash in=15 out=5 time=\d+ms \| source=untrusted_file_data\]/
+    );
+    assert.equal(capturedBodies[1].messages[1].content.includes(fakeApiKey), true);
+
+    // 3. generate_to_file forwards redact_secrets (default true vs explicit false)
+    const genRedacted = await client.callTool({
+      name: "deepseek_generate_to_file",
+      arguments: {
+        input_paths: ["app.log"],
+        output_path: "out1.js",
+        instruction: "Generate",
+        worktree_root: allowedDir
+      }
+    });
+    assert.equal(genRedacted.isError, undefined);
+    assert.equal(JSON.parse(genRedacted.content[0].text).redactedCount, 2);
+    assert.equal(capturedBodies[2].messages[1].content.includes(fakeApiKey), false);
+
+    const genRaw = await client.callTool({
+      name: "deepseek_generate_to_file",
+      arguments: {
+        input_paths: ["app.log"],
+        output_path: "out2.js",
+        instruction: "Generate raw",
+        worktree_root: allowedDir,
+        redact_secrets: false
+      }
+    });
+    assert.equal(genRaw.isError, undefined);
+    assert.equal(JSON.parse(genRaw.content[0].text).redactedCount, 0);
+    assert.equal(capturedBodies[3].messages[1].content.includes(fakeApiKey), true);
+
+    // 4. repo_map allowed for root and subdir, blocked for outside dir and symlink escape
+    const mapAllowed = await client.callTool({
+      name: "repo_map",
+      arguments: { repo_path: join(allowedDir, "sub") }
+    });
+    assert.equal(mapAllowed.isError, undefined);
+    assert.match(mapAllowed.content[0].text, /index\.js/);
+
+    const mapOutside = await client.callTool({
+      name: "repo_map",
+      arguments: { repo_path: outsideDir }
+    });
+    assert.equal(mapOutside.isError, true);
+    assert.equal(JSON.parse(mapOutside.content[0].text).error, "OUTSIDE_ALLOWED_ROOT");
+
+    const mapSymlinkEscape = await client.callTool({
+      name: "repo_map",
+      arguments: { repo_path: join(allowedDir, "escape-link") }
+    });
+    assert.equal(mapSymlinkEscape.isError, true);
+    assert.equal(JSON.parse(mapSymlinkEscape.content[0].text).error, "OUTSIDE_ALLOWED_ROOT");
+  } finally {
+    await client.close();
+    await server.close();
+    rmSync(allowedDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
   }
 });

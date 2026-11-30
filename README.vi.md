@@ -1,4 +1,4 @@
-# deepseek-worker (v2.2)
+# deepseek-worker (v2.3)
 
 [![CI](https://github.com/nguyentronghieutl2k6-art/deepseek-worker/actions/workflows/ci.yml/badge.svg)](https://github.com/nguyentronghieutl2k6-art/deepseek-worker/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -31,7 +31,7 @@ flowchart TD
         Board["board.json + HANDOFF.live.md (Khóa board.lock + rev)"]
     end
 
-    subgraph MCP["MCP Server: deepseek-worker v2.2.0"]
+    subgraph MCP["MCP Server: deepseek-worker v2.3.0"]
         Analyze["deepseek_analyze_files (preset + tier + nén log 50MB)"]
         Generate["deepseek_generate_to_file (tier + include_repo_map)"]
         RepoMap["repo_map (Quét cây + chữ ký hàm cục bộ $0)"]
@@ -57,9 +57,9 @@ flowchart TD
 
 | Tool | Mục đích | Điểm an toàn / tối ưu |
 | :--- | :--- | :--- |
-| `deepseek_analyze_files` | Đọc file/log trực tiếp từ đĩa qua DeepSeek; hỗ trợ `preset` (`general` / `qa_audit` / `log_root_cause`), `tier` (`fast` -> `deepseek-flash`, `deep` -> `deepseek-v4-pro` tự bật `thinking`), `compress_logs` và `max_lines` (mặc định 30, 80 cho `qa_audit`, tối đa 150) | Tự động nén log luồng tới **50 MB** (gom dòng trùng `[×N]`, giữ nguyên `ERROR`/stack trace) để tổng tải gửi API luôn **≤ 2 MB**; dòng `[usage: ...]` luôn tách riêng không làm vỡ bảng Markdown; chặn mọi file bí mật. |
-| `deepseek_generate_to_file` | Đọc file tham chiếu, gọi DeepSeek (`tier: "fast" \| "deep"`) sinh unit test / mock data / boilerplate, hỗ trợ `include_repo_map: true` để đính kèm bản đồ mã nguồn cục bộ | Ghi thẳng xuống đĩa trong biên `worktree_root` (chặn `..` và symlink thoát biên), bóc vỏ code fence, **không đẩy code thô về ngữ cảnh chính**. |
-| `repo_map` | Quét cục bộ cấu trúc thư mục và chữ ký hàm/class/export chính (`repo_path`, `max_depth`, `max_files`, `include_symbols`) | Chạy cục bộ qua `git ls-files` (hoặc duyệt thư mục bỏ qua thư mục rác), lọc mọi file nhạy cảm qua `isSensitivePath`, **tốn \$0 API và không cần `DEEPSEEK_API_KEY`**. |
+| `deepseek_analyze_files` | Đọc file/log trực tiếp từ đĩa qua DeepSeek; hỗ trợ `preset` (`general` / `qa_audit` / `log_root_cause`), `tier` (`fast` -> `deepseek-flash`, `deep` -> `deepseek-v4-pro` tự bật `thinking`), `compress_logs`, `max_lines` (mặc định 30, 80 cho `qa_audit`, tối đa 150), `worktree_root` và `redact_secrets` (mặc định `true`) | Khóa biên đọc trong cùng 1 Git repo (hoặc `worktree_root` / `DEEPSEEK_ALLOWED_READ_ROOTS`), tự che bí mật nội dòng, nén log luồng tới **50 MB** (`≤ 2 MB` gửi API), bọc dữ liệu trong `<untrusted_file_content>`, và tách riêng dòng `[usage: ... \| source=untrusted_file_data]` không làm vỡ bảng Markdown. |
+| `deepseek_generate_to_file` | Đọc file tham chiếu, gọi DeepSeek (`tier: "fast" \| "deep"`) sinh unit test / mock data / boilerplate, hỗ trợ `include_repo_map: true` và `redact_secrets` (mặc định `true`) | Ghi nguyên tử trong biên `worktree_root` (chặn `..`, symlink thoát biên/cùng worktree, và các mục tiêu RCE bảo vệ như `package.json`, `.husky/**`, `.github/workflows/**`), che bí mật nội dòng, bóc vỏ code fence, **không đẩy code thô về ngữ cảnh chính**. |
+| `repo_map` | Quét cục bộ cấu trúc thư mục và chữ ký hàm/class/export chính (`repo_path`, `max_depth`, `max_files`, `include_symbols`) | Chạy cục bộ qua `git ls-files` (hoặc duyệt thư mục bỏ qua thư mục rác), tuân thủ `DEEPSEEK_ALLOWED_READ_ROOTS` khi được cấu hình, lọc mọi file nhạy cảm qua `isSensitivePath`, **tốn \$0 API và không cần `DEEPSEEK_API_KEY`**. |
 | `read_board` | Đọc bảng tin bàn giao mới nhất từ `<git-common-dir>/multi-agent/board.json` kèm `decisions` ghim và `worktreeStatus.behindMain` | Dùng chung tức thời giữa mọi Git Worktree của cùng dự án, tốn \$0 API. |
 | `post_handoff` | Ghi trạng thái bàn giao (`changed_files`, `contracts_changed`, `next_tasks`, `blockers`, `decisions`) | Khóa file độc quyền `board.lock` + kiểm tra phiên bản lạc quan `rev` (`REV_CONFLICT`), tự xuất `HANDOFF.live.md`. |
 
@@ -112,9 +112,11 @@ Sau đó:
 
 ## Nguyên tắc An toàn & Bảo mật
 
+Xem [SECURITY.md](./SECURITY.md) để đọc đầy đủ Threat Model (ranh giới tầng ứng dụng vs OS/kernel), 3 chế độ triển khai (Mặc định, Linux `bubblewrap`, Strict Mode), lưu ý dữ liệu cloud API & `git diff`, và quy trình báo cáo lỗ hổng.
+
 - **Không bọc CLI gói cá nhân:** Không tự động chạy `agy -p` hay `claude -p`.
-- **Không đụng chạm OAuth / Bí mật:** Sandbox chuẩn hóa dot-segments (chặn cả dạng `.env/.`), chặn đọc/ghi `.env` (cho phép `.env.example`, `.env.sample`, `.env.template`), `.credentials.json`, `oauth_creds.json`, `.npmrc`, `.netrc`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.git/*`, từ chối file nhị phân chứa byte `\0` khi nén log, và chặn ghi ra ngoài `worktree_root` kể cả qua symlink treo.
-- **Kiểm thử tự động:** `npm test` (44 bài kiểm thử gồm Git Worktree thật, symlink, sandbox, nén log luồng, `repo_map`, định tuyến model/preset, giao thức MCP qua `InMemoryTransport` + `StdioClientTransport` và trình cài đặt).
+- **Phòng thủ nhiều lớp (v2.3):** Khóa biên đọc trong 1 Git repo (hoặc `worktree_root` / `DEEPSEEK_ALLOWED_READ_ROOTS`), chặn file/thư mục nhạy cảm (`.env`, `.credentials.json`, `oauth_creds.json`, `.ssh`, `.aws`, `.gemini/config`, `.claude`, `/etc`, v.v.), chặn ghi vào mục tiêu RCE (`package.json`, `.husky/**`, `.github/workflows/**`) và symlink, tự che bí mật nội dòng trước khi gửi API (`redact_secrets: true`), ép `DEEPSEEK_BASE_URL` chỉ dùng HTTPS (ngoại lệ loopback), bọc nội dung file chống prompt injection, và hỗ trợ cô lập Linux `bubblewrap` Whitelist `$HOME` qua `scripts/run-bwrap.sh` kèm Strict Mode (`DEEPSEEK_REQUIRE_OS_SANDBOX=1`).
+- **Kiểm thử tự động:** `npm test` (75 bài kiểm thử gồm Git Worktree thật, symlink, khóa biên sandbox, che bí mật nội dòng, chuỗi kiểm thử bảo mật đầu-cuối, nén log luồng, `repo_map`, định tuyến model/preset, giao thức MCP qua `InMemoryTransport` + `StdioClientTransport` và trình cài đặt).
 
 ## Giấy phép
 

@@ -1,8 +1,78 @@
+import { realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { readBoard, postHandoff } from "./board.js";
 import { analyzeFiles, generateToFile } from "./deepseek.js";
 import { buildRepoMap } from "./repo-map.js";
+import { parseAllowedReadRoots } from "./sandbox.js";
+
+function createError(code, message, cause) {
+  const err = cause ? new Error(message, { cause }) : new Error(message);
+  err.code = code;
+  return err;
+}
+
+function isSameOrInsideDirectory(rootDir, targetPath) {
+  const rel = relative(rootDir, targetPath);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+}
+
+async function resolveNearestRealPath(targetPath) {
+  const resolved = resolve(targetPath);
+  try {
+    return { realPath: await realpath(resolved), exists: true };
+  } catch (err) {
+    if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+      throw err;
+    }
+  }
+  const tail = [];
+  let current = resolved;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return { realPath: resolved, exists: false };
+    }
+    tail.unshift(basename(current));
+    current = parent;
+    try {
+      const realAncestor = await realpath(current);
+      return { realPath: join(realAncestor, ...tail), exists: false };
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        throw err;
+      }
+    }
+  }
+}
+
+async function assertRepoPathAllowed(repoPathArg, env) {
+  const envRoots = await parseAllowedReadRoots(env);
+  if (envRoots.length === 0) {
+    return;
+  }
+
+  const candidate = repoPathArg === undefined ? process.cwd() : repoPathArg;
+  if (typeof candidate !== "string" || candidate.trim().length === 0) {
+    throw createError("INVALID_REPO_PATH", "repoPath must be a non-empty directory path");
+  }
+
+  const { realPath, exists } = await resolveNearestRealPath(candidate);
+  const isAllowed = envRoots.some((root) => isSameOrInsideDirectory(root, realPath));
+  if (!isAllowed) {
+    throw createError(
+      "OUTSIDE_ALLOWED_ROOT",
+      `repo_path is outside DEEPSEEK_ALLOWED_READ_ROOTS: ${candidate}`
+    );
+  }
+  if (!exists) {
+    throw createError("INVALID_REPO_PATH", `Invalid repoPath: ${candidate}`);
+  }
+}
 
 function formatToolError(err) {
   return {
@@ -28,7 +98,11 @@ function formatAnalyzeOutput(result) {
   const inTok = typeof result.usage?.prompt_tokens === "number" ? result.usage.prompt_tokens : 0;
   const outTok = typeof result.usage?.completion_tokens === "number" ? result.usage.completion_tokens : 0;
   const durationMs = typeof result.durationMs === "number" ? result.durationMs : 0;
-  const footer = `[usage: model=${result.model} in=${inTok} out=${outTok} time=${durationMs}ms]`;
+  const redactedSegment =
+    typeof result.redactedCount === "number" && result.redactedCount > 0
+      ? ` | redacted=${result.redactedCount}`
+      : "";
+  const footer = `[usage: model=${result.model} in=${inTok} out=${outTok} time=${durationMs}ms${redactedSegment} | source=untrusted_file_data]`;
   const summary = result.summary ?? "";
   const lines = summary.length > 0 ? summary.split("\n") : [];
   if (lines.length === 0) {
@@ -53,7 +127,7 @@ export function createMcpServer(deps = {}) {
 
   const server = new McpServer({
     name: "deepseek-worker",
-    version: "2.2.0"
+    version: "2.3.0"
   });
 
   server.registerTool(
@@ -94,7 +168,15 @@ export function createMcpServer(deps = {}) {
           .min(1)
           .max(150)
           .optional()
-          .describe("Optional maximum number of output lines (default 30, 80 for qa_audit, max 150).")
+          .describe("Optional maximum number of output lines (default 30, 80 for qa_audit, max 150)."),
+        worktree_root: z
+          .string()
+          .optional()
+          .describe("Optional root directory to confine file reads to (must also stay within DEEPSEEK_ALLOWED_READ_ROOTS if configured)."),
+        redact_secrets: z
+          .boolean()
+          .optional()
+          .describe("Optional flag to redact inline secrets before sending content to DeepSeek API (default true).")
       }
     },
     async (args) => {
@@ -107,6 +189,8 @@ export function createMcpServer(deps = {}) {
           thinking: args.thinking,
           compressLogs: args.compress_logs,
           maxLines: args.max_lines,
+          worktreeRoot: args.worktree_root,
+          redactSecrets: args.redact_secrets,
           env,
           fetchImpl
         });
@@ -151,7 +235,11 @@ export function createMcpServer(deps = {}) {
         include_repo_map: z
           .boolean()
           .optional()
-          .describe("Optional flag to include a local repository map of worktree_root in the prompt context (defaults to false).")
+          .describe("Optional flag to include a local repository map of worktree_root in the prompt context (defaults to false)."),
+        redact_secrets: z
+          .boolean()
+          .optional()
+          .describe("Optional flag to redact inline secrets from reference inputs and repository map before sending to DeepSeek API (default true).")
       }
     },
     async (args) => {
@@ -164,6 +252,7 @@ export function createMcpServer(deps = {}) {
           tier: args.tier,
           thinking: args.thinking,
           includeRepoMap: args.include_repo_map,
+          redactSecrets: args.redact_secrets,
           env,
           fetchImpl
         });
@@ -208,6 +297,7 @@ export function createMcpServer(deps = {}) {
     },
     async (args) => {
       try {
+        await assertRepoPathAllowed(args.repo_path, env);
         const result = await buildRepoMap({
           repoPath: args.repo_path,
           maxDepth: args.max_depth,

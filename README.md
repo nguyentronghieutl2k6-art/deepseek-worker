@@ -1,4 +1,4 @@
-# deepseek-worker (v2.2)
+# deepseek-worker (v2.3)
 
 [![CI](https://github.com/nguyentronghieutl2k6-art/deepseek-worker/actions/workflows/ci.yml/badge.svg)](https://github.com/nguyentronghieutl2k6-art/deepseek-worker/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -31,7 +31,7 @@ flowchart TD
         Board["board.json + HANDOFF.live.md (board.lock + rev)"]
     end
 
-    subgraph MCP["MCP Server: deepseek-worker v2.2.0"]
+    subgraph MCP["MCP Server: deepseek-worker v2.3.0"]
         Analyze["deepseek_analyze_files (preset + tier + 50MB log compression)"]
         Generate["deepseek_generate_to_file (tier + include_repo_map)"]
         RepoMap["repo_map (Local $0 tree + symbol scanner)"]
@@ -57,9 +57,9 @@ flowchart TD
 
 | Tool | Purpose | Safety & Optimization |
 | :--- | :--- | :--- |
-| `deepseek_analyze_files` | Reads files/logs directly from disk and sends them to DeepSeek; supports `preset` (`general` / `qa_audit` / `log_root_cause`), `tier` (`fast` -> `deepseek-flash`, `deep` -> `deepseek-v4-pro` with `thinking` enabled by default), `compress_logs`, and `max_lines` (default 30, 80 for `qa_audit`, max 150) | Automatically stream-compresses repetitive logs up to **50 MB** (deduplicating lines into `[×N]` while preserving `ERROR`/stack traces) so the outbound API payload stays **≤ 2 MB**; `[usage: ...]` always renders on its own line without breaking Markdown tables; blocks all sensitive files. |
-| `deepseek_generate_to_file` | Reads reference files, calls DeepSeek (`tier: "fast" \| "deep"`) to generate unit tests / mock data / boilerplate, with optional `include_repo_map: true` to attach a local repo map | Writes directly to disk inside `worktree_root` (blocks `..` and escaping symlinks), strips Markdown code fences, and **never dumps raw generated code back into the primary context**. |
-| `repo_map` | Locally scans directory structure and key function/class/export signatures (`repo_path`, `max_depth`, `max_files`, `include_symbols`) | Runs locally via `git ls-files` (or directory walk skipping build/dependency folders), filters every path through `isSensitivePath`, **costs \$0 API and requires no `DEEPSEEK_API_KEY`**. |
+| `deepseek_analyze_files` | Reads files/logs directly from disk and sends them to DeepSeek; supports `preset` (`general` / `qa_audit` / `log_root_cause`), `tier` (`fast` -> `deepseek-flash`, `deep` -> `deepseek-v4-pro` with `thinking` enabled by default), `compress_logs`, `max_lines` (default 30, 80 for `qa_audit`, max 150), `worktree_root`, and `redact_secrets` (default `true`) | Confines reads to the same Git repo (or `worktree_root` / `DEEPSEEK_ALLOWED_READ_ROOTS`), auto-redacts inline secrets, stream-compresses repetitive logs up to **50 MB** (`≤ 2 MB` outbound payload), wraps file data in `<untrusted_file_content>`, and renders `[usage: ... \| source=untrusted_file_data]` on its own line without breaking Markdown tables. |
+| `deepseek_generate_to_file` | Reads reference files, calls DeepSeek (`tier: "fast" \| "deep"`) to generate unit tests / mock data / boilerplate, with optional `include_repo_map: true` and `redact_secrets` (default `true`) | Writes atomically inside `worktree_root` (blocking `..`, escaping/same-worktree symlinks, and protected RCE targets like `package.json`, `.husky/**`, `.github/workflows/**`), redacts inline secrets from inputs/repo map, strips Markdown code fences, and **never dumps raw generated code back into the primary context**. |
+| `repo_map` | Locally scans directory structure and key function/class/export signatures (`repo_path`, `max_depth`, `max_files`, `include_symbols`) | Runs locally via `git ls-files` (or directory walk skipping build/dependency folders), enforces `DEEPSEEK_ALLOWED_READ_ROOTS` when set, filters every path through `isSensitivePath`, **costs \$0 API and requires no `DEEPSEEK_API_KEY`**. |
 | `read_board` | Reads the latest handoff board from `<git-common-dir>/multi-agent/board.json` including pinned `decisions` and `worktreeStatus.behindMain` | Instantly shared across every Git Worktree of the same repository at \$0 API cost. |
 | `post_handoff` | Writes handoff state (`changed_files`, `contracts_changed`, `next_tasks`, `blockers`, `decisions`) | Uses exclusive `board.lock` + optimistic `rev` concurrency check (`REV_CONFLICT`), and automatically renders `HANDOFF.live.md`. |
 
@@ -112,9 +112,11 @@ Next:
 
 ## Security & Safety Principles
 
+See [SECURITY.md](./SECURITY.md) for the full threat model (application vs. OS/kernel boundaries), 3 deployment modes (Default, Linux `bubblewrap`, Strict Mode), cloud API handling, and vulnerability reporting.
+
 - **No personal-plan CLI wrapping:** Never automates or wraps `agy -p` or `claude -p`.
-- **Zero OAuth / secret access:** Sandbox normalizes dot-segments (blocking bypasses like `.env/.`), blocks reading/writing `.env` (allowing `.env.example`, `.env.sample`, `.env.template`), `.credentials.json`, `oauth_creds.json`, `.npmrc`, `.netrc`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.git/*`, rejects binary files containing `\0` during log compression, and blocks writes outside `worktree_root` including dangling symlinks.
-- **Automated test suite:** `npm test` (44 tests covering real Git Worktrees, symlinks, sandbox hardening, streaming log deduplication, `repo_map`, model/preset routing, MCP protocol over `InMemoryTransport` + `StdioClientTransport`, and the installer).
+- **Defense-in-depth sandbox (v2.3):** Confines reads to a single Git repository (or `worktree_root` / `DEEPSEEK_ALLOWED_READ_ROOTS`), blocks sensitive credentials/system paths (`.env`, `.credentials.json`, `oauth_creds.json`, `.ssh`, `.aws`, `.gemini/config`, `.claude`, `/etc`, etc.), blocks writes to protected RCE paths (`package.json`, `.husky/**`, `.github/workflows/**`) and symlinks, redacts inline secrets before API calls (`redact_secrets: true`), enforces HTTPS-only `DEEPSEEK_BASE_URL` (with loopback exception), wraps untrusted file contents against prompt injection, and supports optional Linux `bubblewrap` Whitelist `$HOME` isolation via `scripts/run-bwrap.sh` plus fail-closed `DEEPSEEK_REQUIRE_OS_SANDBOX=1` Strict Mode.
+- **Automated test suite:** `npm test` (75 tests covering real Git Worktrees, symlinks, sandbox boundaries, inline secret redaction, end-to-end security attack chains, streaming log deduplication, `repo_map`, model/preset routing, MCP protocol over `InMemoryTransport` + `StdioClientTransport`, and the installer).
 
 ## License
 
