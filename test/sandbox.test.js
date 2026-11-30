@@ -540,3 +540,108 @@ test("validateWritePath blocks PROTECTED_WRITE_PATH targets case-insensitively w
     rmSync(wt, { recursive: true, force: true });
   }
 });
+
+test("validateReadPaths rejects non-array allowedRoots with INVALID_ALLOWED_ROOT", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-nonarr-roots-"));
+  const f = join(dir, "a.js");
+  writeFileSync(f, "export const a = 1;\n");
+
+  try {
+    for (const badRoots of [dir, 123, { root: dir }, true]) {
+      await assert.rejects(
+        () => validateReadPaths([f], MAX_INPUT_BYTES, { allowedRoots: badRoots }),
+        (err) => err.code === "INVALID_ALLOWED_ROOT",
+        `expected INVALID_ALLOWED_ROOT for allowedRoots=${JSON.stringify(badRoots)}`
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validateReadPaths preserves .git/multi-agent board carve-out under requireSameGitRepo and blocks cross-repo or fake .git", async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-git-board-scope-"));
+  const repoA = join(base, "repoA");
+  const repoB = join(base, "repoB");
+  const nonGit = join(base, "non-git");
+  mkdirSync(repoA);
+  mkdirSync(repoB);
+  mkdirSync(nonGit);
+
+  execFileSync("git", ["init", "-b", "main", repoA], { stdio: "ignore" });
+  execFileSync("git", ["init", "-b", "main", repoB], { stdio: "ignore" });
+
+  const boardDirA = join(repoA, ".git", "multi-agent");
+  mkdirSync(boardDirA, { recursive: true });
+  const handoffA = join(boardDirA, "HANDOFF.live.md");
+  const fileA = join(repoA, "a.js");
+  const fileB = join(repoB, "b.js");
+  writeFileSync(handoffA, "# Handoff\n");
+  writeFileSync(fileA, "export const a = 1;\n");
+  writeFileSync(fileB, "export const b = 2;\n");
+
+  const fakeBoardDir = join(nonGit, ".git", "multi-agent");
+  mkdirSync(fakeBoardDir, { recursive: true });
+  const fakeHandoff = join(fakeBoardDir, "HANDOFF.live.md");
+  writeFileSync(fakeHandoff, "# Fake\n");
+
+  try {
+    const okBoardOnly = await validateReadPaths([handoffA], MAX_INPUT_BYTES, {
+      requireSameGitRepo: true
+    });
+    assert.equal(okBoardOnly.length, 1);
+
+    const okBoardAndFile = await validateReadPaths([handoffA, fileA], MAX_INPUT_BYTES, {
+      requireSameGitRepo: true
+    });
+    assert.equal(okBoardAndFile.length, 2);
+
+    await assert.rejects(
+      () =>
+        validateReadPaths([handoffA, fileB], MAX_INPUT_BYTES, {
+          requireSameGitRepo: true
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+
+    await assert.rejects(
+      () =>
+        validateReadPaths([fakeHandoff], MAX_INPUT_BYTES, {
+          requireSameGitRepo: true
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("resolveGitToplevel resolves symlinks before taking dirname", () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-git-symlink-"));
+  const repoA = join(base, "repoA");
+  const repoB = join(base, "repoB");
+  const nonGit = join(base, "non-git");
+  mkdirSync(repoA);
+  mkdirSync(repoB);
+  mkdirSync(nonGit);
+
+  execFileSync("git", ["init", "-b", "main", repoA], { stdio: "ignore" });
+  execFileSync("git", ["init", "-b", "main", repoB], { stdio: "ignore" });
+
+  const nonGitFile = join(nonGit, "plain.txt");
+  const repoBFile = join(repoB, "b.js");
+  writeFileSync(nonGitFile, "outside\n");
+  writeFileSync(repoBFile, "export const b = 1;\n");
+
+  const linkToNonGit = join(repoA, "link-outside.txt");
+  const linkToRepoB = join(repoA, "link-repoB.js");
+  symlinkSync(nonGitFile, linkToNonGit);
+  symlinkSync(repoBFile, linkToRepoB);
+
+  try {
+    assert.equal(resolveGitToplevel(linkToNonGit), null);
+    assert.equal(resolveGitToplevel(linkToRepoB), realpathSync(repoB));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

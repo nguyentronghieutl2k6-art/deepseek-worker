@@ -291,12 +291,32 @@ export async function parseAllowedReadRoots(env = process.env) {
   return normalizeAllowedRoots(entries);
 }
 
+function isAllowedMultiAgentBoardPath(filePath) {
+  const lowerSegments = normalizePathSegments(filePath).map((seg) => seg.toLowerCase());
+  if (lowerSegments.length < 3) {
+    return false;
+  }
+  const gitIndex = lowerSegments.indexOf(".git");
+  return (
+    gitIndex !== -1 &&
+    lowerSegments.length === gitIndex + 3 &&
+    lowerSegments[gitIndex + 1] === "multi-agent" &&
+    ALLOWED_MULTI_AGENT_FILES.has(lowerSegments[gitIndex + 2])
+  );
+}
+
 export function resolveGitToplevel(targetPath) {
   if (typeof targetPath !== "string" || targetPath.trim().length === 0) {
     return null;
   }
 
-  const resolved = resolve(targetPath);
+  let resolved = resolve(targetPath);
+  try {
+    resolved = realpathSync(resolved);
+  } catch {
+    // Fall back to resolved path when targetPath does not exist yet
+  }
+
   let dir;
   try {
     const st = statSync(resolved);
@@ -331,6 +351,10 @@ export async function validateReadPaths(
   const { perFileMaxBytes, allowedRoots, requireSameGitRepo = false } = options || {};
   if (!Array.isArray(filePaths) || filePaths.length === 0) {
     throw createError("EMPTY_PATHS", "At least one file path is required");
+  }
+
+  if (allowedRoots !== undefined && allowedRoots !== null && !Array.isArray(allowedRoots)) {
+    throw createError("INVALID_ALLOWED_ROOT", "allowedRoots must be an array of directory paths");
   }
 
   const hasAllowedRoots = Array.isArray(allowedRoots) && allowedRoots.length > 0;
@@ -380,7 +404,14 @@ export async function validateReadPaths(
         );
       }
     } else if (requireSameGitRepo) {
-      const realToplevel = resolveGitToplevel(realPath);
+      let realToplevel = resolveGitToplevel(realPath);
+      if (!realToplevel && isAllowedMultiAgentBoardPath(realPath)) {
+        const candidateRepoRoot = dirname(dirname(dirname(realPath)));
+        const candidateToplevel = resolveGitToplevel(candidateRepoRoot);
+        if (candidateToplevel && candidateToplevel === candidateRepoRoot) {
+          realToplevel = candidateToplevel;
+        }
+      }
       if (!realToplevel || !isInsideDirectory(realToplevel, realPath)) {
         throw createError(
           "OUTSIDE_ALLOWED_ROOT",
