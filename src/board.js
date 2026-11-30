@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const MAX_HISTORY = 20;
@@ -199,12 +199,24 @@ function renderHandoffMarkdown(board) {
   ].join("\n");
 }
 
+async function ensurePosixMode(targetPath, mode) {
+  if (process.platform !== "win32") {
+    await chmod(targetPath, mode);
+  }
+}
+
 async function writeAtomic(dir, filename, content) {
   const seq = ++tmpSeq;
   const tmpPath = join(dir, `.tmp-${process.pid}-${Date.now()}-${seq}-${filename}`);
   const finalPath = join(dir, filename);
-  await writeFile(tmpPath, content, "utf8");
-  await rename(tmpPath, finalPath);
+  try {
+    await writeFile(tmpPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    await ensurePosixMode(tmpPath, 0o600);
+    await rename(tmpPath, finalPath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 }
 
 function sleep(ms) {
@@ -219,7 +231,7 @@ async function withBoardLock(multiAgentDir, fn) {
 
   while (true) {
     try {
-      handle = await open(lockPath, "wx");
+      handle = await open(lockPath, "wx", 0o600);
       break;
     } catch (err) {
       if (err?.code !== "EEXIST") {
@@ -265,7 +277,8 @@ async function withBoardLock(multiAgentDir, fn) {
 export async function postHandoff(input) {
   const commonDir = resolveGitCommonDir(input.repoPath);
   const multiAgentDir = join(commonDir, "multi-agent");
-  await mkdir(multiAgentDir, { recursive: true });
+  await mkdir(multiAgentDir, { recursive: true, mode: 0o700 });
+  await ensurePosixMode(multiAgentDir, 0o700);
 
   return withBoardLock(multiAgentDir, async () => {
     const current = await readBoardFromCommonDir(commonDir);

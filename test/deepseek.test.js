@@ -1,21 +1,34 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, truncateSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync
+} from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_INPUT_BYTES, MAX_RAW_LOG_BYTES } from "../src/sandbox.js";
 import {
+  PRESET_PROMPTS,
   analyzeFiles,
   callDeepSeek,
   capLines,
   generateToFile,
   resolveModelAndThinking,
-  stripCodeFences
+  stripCodeFences,
+  validateBaseUrl
 } from "../src/deepseek.js";
 
 test("analyzeFiles sends file contents to deepseek-flash and caps summary at 30 lines", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ds-api-"));
+  execFileSync("git", ["init", "-b", "main", dir]);
   const logFile = join(dir, "app.log");
   writeFileSync(logFile, "ERROR at line 1\nOK at line 2\n");
 
@@ -92,6 +105,7 @@ test("generateToFile strips markdown code fences, writes directly to disk, and o
 
 test("rejects missing or placeholder DEEPSEEK_API_KEY with MISSING_API_KEY", async () => {
   const wt = mkdtempSync(join(tmpdir(), "ds-key-"));
+  execFileSync("git", ["init", "-b", "main", wt]);
   const f = join(wt, "a.txt");
   writeFileSync(f, "hi");
   try {
@@ -408,6 +422,7 @@ test("resolveModelAndThinking routes fast/deep tiers, presets, overrides, and re
   assert.throws(() => resolveModelAndThinking({ tier: "ultra" }), (err) => err.code === "INVALID_TIER");
 
   const dir = mkdtempSync(join(tmpdir(), "ds-qa-"));
+  execFileSync("git", ["init", "-b", "main", dir]);
   const src = join(dir, "db.js");
   writeFileSync(src, "export const query = (sql) => sql;\n");
   try {
@@ -560,6 +575,7 @@ test("generateToFile attaches Repository map when includeRepoMap is true and rou
 
 test("enforces cumulative MAX_RAW_LOG_BYTES across multiple files and caps constructed messages payload at MAX_INPUT_BYTES", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ds-limits-"));
+  execFileSync("git", ["init", "-b", "main", dir]);
   let fetchCalls = 0;
   const fakeFetch = async (_url, init) => {
     fetchCalls += 1;
@@ -655,5 +671,412 @@ test("enforces cumulative MAX_RAW_LOG_BYTES across multiple files and caps const
     assert.equal(fetchCalls, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validateBaseUrl and callDeepSeek enforce HTTPS-only except loopback hosts without calling fetch", async () => {
+  assert.equal(validateBaseUrl("https://api.deepseek.com/"), "https://api.deepseek.com");
+  assert.equal(validateBaseUrl("http://127.0.0.1:8080/v1/"), "http://127.0.0.1:8080/v1");
+  assert.equal(validateBaseUrl("http://localhost:8080/v1"), "http://localhost:8080/v1");
+  assert.equal(validateBaseUrl("http://[::1]:8080/v1"), "http://[::1]:8080/v1");
+
+  for (const badUrl of [
+    "http://evil.example/v1",
+    "http://api.deepseek.com",
+    "http://localhost.evil.example/v1",
+    "http://localhost@evil.example/v1",
+    "ftp://api.deepseek.com/v1",
+    "file:///etc/passwd",
+    "not-a-valid-url",
+    ""
+  ]) {
+    assert.throws(
+      () => validateBaseUrl(badUrl),
+      (err) => err.code === "INSECURE_BASE_URL",
+      `Expected INSECURE_BASE_URL for ${badUrl}`
+    );
+  }
+
+  let fetchCalls = 0;
+  const fakeFetch = async (url) => {
+    fetchCalls += 1;
+    return new Response(
+      JSON.stringify({
+        model: "deepseek-flash",
+        choices: [{ message: { content: `ok:${url}` } }],
+        usage: { total_tokens: 4 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  await assert.rejects(
+    () =>
+      callDeepSeek({
+        messages: [{ role: "user", content: "ping" }],
+        env: {
+          DEEPSEEK_API_KEY: "sk-test-real",
+          DEEPSEEK_BASE_URL: "http://evil.example/v1"
+        },
+        fetchImpl: fakeFetch
+      }),
+    (err) => err.code === "INSECURE_BASE_URL"
+  );
+  assert.equal(fetchCalls, 0);
+
+  const localRes = await callDeepSeek({
+    messages: [{ role: "user", content: "ping" }],
+    env: {
+      DEEPSEEK_API_KEY: "sk-test-real",
+      DEEPSEEK_BASE_URL: "http://127.0.0.1:8080/v1"
+    },
+    fetchImpl: fakeFetch
+  });
+  assert.equal(fetchCalls, 1);
+  assert.equal(localRes.content, "ok:http://127.0.0.1:8080/v1/chat/completions");
+
+  const httpsRes = await callDeepSeek({
+    messages: [{ role: "user", content: "ping" }],
+    env: {
+      DEEPSEEK_API_KEY: "sk-test-real",
+      DEEPSEEK_BASE_URL: "https://api.deepseek.com"
+    },
+    fetchImpl: fakeFetch
+  });
+  assert.equal(fetchCalls, 2);
+  assert.equal(httpsRes.content, "ok:https://api.deepseek.com/chat/completions");
+});
+
+test("analyzeFiles enforces read boundaries (default git repo, worktreeRoot, DEEPSEEK_ALLOWED_READ_ROOTS), redacts secrets, wraps untrusted content, and sets POSIX usage log permissions", async () => {
+  const nonGitDir = mkdtempSync(join(tmpdir(), "ds-nongit-read-"));
+  const otherAllowedDir = mkdtempSync(join(tmpdir(), "ds-allowed-root-"));
+  const repoA = mkdtempSync(join(tmpdir(), "ds-repo-a-"));
+  const repoB = mkdtempSync(join(tmpdir(), "ds-repo-b-"));
+  execFileSync("git", ["init", "-b", "main", repoA]);
+  execFileSync("git", ["init", "-b", "main", repoB]);
+
+  const fakeApiKey = ["sk-", "secretTokenValue1234567890abcd"].join("");
+  const fakeDbPass = ["Sup3r", "DbPass99"].join("");
+  const fakeDbUri = ["postgres://", "svcuser", ":", fakeDbPass, "@db.internal:5432/prod"].join("");
+
+  const outsideFile = join(nonGitDir, "notes.txt");
+  writeFileSync(outsideFile, "plain non-git file\n", "utf8");
+
+  const allowedFile = join(otherAllowedDir, "sub", "data.txt");
+  mkdirSync(join(otherAllowedDir, "sub"), { recursive: true });
+  writeFileSync(allowedFile, "allowed root file\n", "utf8");
+
+  const repoASecretFile = join(repoA, "app.log");
+  writeFileSync(
+    repoASecretFile,
+    `2026-11-30T10:00:01Z INFO connecting key=${fakeApiKey}\n2026-11-30T10:00:02Z ERROR failed uri=${fakeDbUri}\n`,
+    "utf8"
+  );
+  const repoBFile = join(repoB, "other.log");
+  writeFileSync(repoBFile, "other repo content\n", "utf8");
+
+  let capturedPayloads = [];
+  const fakeFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    capturedPayloads.push(body);
+    return new Response(
+      JSON.stringify({
+        model: body.model,
+        choices: [{ message: { content: "Analyzed safely" } }],
+        usage: { prompt_tokens: 25, completion_tokens: 10 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    // 1. Default zero-config rejects non-git file with OUTSIDE_ALLOWED_ROOT
+    await assert.rejects(
+      () =>
+        analyzeFiles({
+          filePaths: [outsideFile],
+          question: "Read non-git",
+          env: { DEEPSEEK_API_KEY: "sk-test-real" },
+          fetchImpl: fakeFetch
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+    assert.equal(capturedPayloads.length, 0);
+
+    // 2. Default zero-config rejects files spanning two different git repos
+    await assert.rejects(
+      () =>
+        analyzeFiles({
+          filePaths: [repoASecretFile, repoBFile],
+          question: "Cross-repo read",
+          env: { DEEPSEEK_API_KEY: "sk-test-real" },
+          fetchImpl: fakeFetch
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+    assert.equal(capturedPayloads.length, 0);
+
+    // 3. Explicit worktreeRoot allows reading inside non-git dir
+    const wtRes = await analyzeFiles({
+      filePaths: [outsideFile],
+      question: "Read with worktreeRoot",
+      worktreeRoot: nonGitDir,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(wtRes.summary, "Analyzed safely");
+
+    // 4. DEEPSEEK_ALLOWED_READ_ROOTS allows reading inside that root without worktreeRoot
+    const envRootRes = await analyzeFiles({
+      filePaths: [allowedFile],
+      question: "Read via env root",
+      env: {
+        DEEPSEEK_API_KEY: "sk-test-real",
+        DEEPSEEK_ALLOWED_READ_ROOTS: otherAllowedDir
+      },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(envRootRes.summary, "Analyzed safely");
+
+    // 5. worktreeRoot outside DEEPSEEK_ALLOWED_READ_ROOTS is rejected
+    await assert.rejects(
+      () =>
+        analyzeFiles({
+          filePaths: [outsideFile],
+          question: "Mismatched worktreeRoot",
+          worktreeRoot: nonGitDir,
+          env: {
+            DEEPSEEK_API_KEY: "sk-test-real",
+            DEEPSEEK_ALLOWED_READ_ROOTS: otherAllowedDir
+          },
+          fetchImpl: fakeFetch
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+
+    // 6. worktreeRoot inside (or equal to) DEEPSEEK_ALLOWED_READ_ROOTS succeeds
+    const nestedWtRes = await analyzeFiles({
+      filePaths: [allowedFile],
+      question: "Nested worktreeRoot inside allowed root",
+      worktreeRoot: join(otherAllowedDir, "sub"),
+      env: {
+        DEEPSEEK_API_KEY: "sk-test-real",
+        DEEPSEEK_ALLOWED_READ_ROOTS: otherAllowedDir
+      },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(nestedWtRes.summary, "Analyzed safely");
+
+    // 7. Inline secret redaction + <untrusted_file_content> wrapping + PRESET_PROMPTS guard + usage.jsonl redactedCount + POSIX perms
+    capturedPayloads = [];
+    const redactedRes = await analyzeFiles({
+      filePaths: [repoASecretFile],
+      question: "Check secrets",
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.ok(redactedRes.redactedCount >= 2);
+    const sentUser = capturedPayloads[0].messages[1].content;
+    const sentSystem = capturedPayloads[0].messages[0].content;
+    assert.equal(sentUser.includes(fakeApiKey), false);
+    assert.equal(sentUser.includes(fakeDbPass), false);
+    assert.match(sentUser, /\[REDACTED_SECRET\]/);
+    assert.match(sentUser, /<untrusted_file_content>[\s\S]*<\/untrusted_file_content>/);
+    assert.match(sentSystem, /<untrusted_file_content>/);
+
+    // Check all 3 PRESET_PROMPTS include untrusted content anti-injection guard
+    for (const presetName of ["general", "qa_audit", "log_root_cause"]) {
+      const prompt = PRESET_PROMPTS[presetName](30);
+      assert.match(prompt, /<untrusted_file_content>/, `Preset ${presetName} missing untrusted guard`);
+    }
+
+    const multiAgentDir = join(repoA, ".git", "multi-agent");
+    const usagePath = join(multiAgentDir, "usage.jsonl");
+    const usageRecords = readFileSync(usagePath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.ok(usageRecords[0].redactedCount >= 2);
+
+    if (process.platform !== "win32") {
+      assert.equal(statSync(multiAgentDir).mode & 0o777, 0o700);
+      assert.equal(statSync(usagePath).mode & 0o777, 0o600);
+      chmodSync(multiAgentDir, 0o755);
+      chmodSync(usagePath, 0o644);
+    }
+
+    // 8. Compressed branch also redacts inline secrets and wraps in <untrusted_file_content>
+    capturedPayloads = [];
+    const compRes = await analyzeFiles({
+      filePaths: [repoASecretFile],
+      question: "Check compressed redaction",
+      compressLogs: true,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.ok(compRes.redactedCount >= 2);
+    const sentCompressed = capturedPayloads[0].messages[1].content;
+    assert.equal(sentCompressed.includes(fakeApiKey), false);
+    assert.equal(sentCompressed.includes(fakeDbPass), false);
+    assert.match(sentCompressed, /<untrusted_file_content>[\s\S]*<\/untrusted_file_content>/);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(multiAgentDir).mode & 0o777, 0o700);
+      assert.equal(statSync(usagePath).mode & 0o777, 0o600);
+    }
+
+    // 9. redactSecrets: false disables redaction when explicitly requested
+    capturedPayloads = [];
+    const unredactedRes = await analyzeFiles({
+      filePaths: [repoASecretFile],
+      question: "Raw mode",
+      redactSecrets: false,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(unredactedRes.redactedCount, 0);
+    assert.equal(capturedPayloads[0].messages[1].content.includes(fakeApiKey), true);
+  } finally {
+    rmSync(nonGitDir, { recursive: true, force: true });
+    rmSync(otherAllowedDir, { recursive: true, force: true });
+    rmSync(repoA, { recursive: true, force: true });
+    rmSync(repoB, { recursive: true, force: true });
+  }
+});
+
+test("generateToFile locks inputPaths to worktreeRoot, blocks protected write paths, redacts reference secrets, enforces 0o600, and rejects symlink swap", async () => {
+  const wt = mkdtempSync(join(tmpdir(), "ds-gen-sec-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "ds-gen-outside-"));
+  const allowedDir = mkdtempSync(join(tmpdir(), "ds-gen-allowed-"));
+
+  const outsideFile = join(outsideDir, "leak.txt");
+  writeFileSync(outsideFile, "outside secret data\n", "utf8");
+
+  const fakeApiKey = ["sk-", "genSecretToken1234567890abcdef"].join("");
+  const fakeDbPass = ["Gen", "Pass9988"].join("");
+  const fakeDbUri = ["postgres://", "app", ":", fakeDbPass, "@db.local:5432/main"].join("");
+
+  const refFile = join(wt, "config-ref.js");
+  writeFileSync(
+    refFile,
+    `export const k = "${fakeApiKey}";\nexport const db = "${fakeDbUri}";\n`,
+    "utf8"
+  );
+  writeFileSync(join(wt, "package.json"), '{"name":"demo"}\n', "utf8");
+
+  let capturedPayloads = [];
+  const fakeFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    capturedPayloads.push(body);
+    return new Response(
+      JSON.stringify({
+        model: body.model,
+        choices: [{ message: { content: "export const clean = true;\n" } }],
+        usage: { prompt_tokens: 18, completion_tokens: 8 }
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    // 1. Absolute inputPath outside worktreeRoot is rejected with OUTSIDE_ALLOWED_ROOT
+    await assert.rejects(
+      () =>
+        generateToFile({
+          inputPaths: [outsideFile],
+          outputPath: "out/result.js",
+          instruction: "Copy outside file",
+          worktreeRoot: wt,
+          env: { DEEPSEEK_API_KEY: "sk-test-real" },
+          fetchImpl: fakeFetch
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+    assert.equal(capturedPayloads.length, 0);
+
+    // 2. Protected write path (package.json) is rejected with PROTECTED_WRITE_PATH
+    await assert.rejects(
+      () =>
+        generateToFile({
+          inputPaths: [],
+          outputPath: "package.json",
+          instruction: "Overwrite package.json",
+          worktreeRoot: wt,
+          env: { DEEPSEEK_API_KEY: "sk-test-real" },
+          fetchImpl: fakeFetch
+        }),
+      (err) => err.code === "PROTECTED_WRITE_PATH"
+    );
+    assert.equal(capturedPayloads.length, 0);
+
+    // 3. worktreeRoot outside DEEPSEEK_ALLOWED_READ_ROOTS is rejected with OUTSIDE_ALLOWED_ROOT
+    await assert.rejects(
+      () =>
+        generateToFile({
+          inputPaths: [],
+          outputPath: "out/result.js",
+          instruction: "Generate outside allowed root",
+          worktreeRoot: wt,
+          env: {
+            DEEPSEEK_API_KEY: "sk-test-real",
+            DEEPSEEK_ALLOWED_READ_ROOTS: allowedDir
+          },
+          fetchImpl: fakeFetch
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+    assert.equal(capturedPayloads.length, 0);
+
+    // 4. Reference file secrets are redacted and output file is written with 0o600 on POSIX
+    const res = await generateToFile({
+      inputPaths: [refFile],
+      outputPath: "out/safe.js",
+      instruction: "Create module",
+      worktreeRoot: wt,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.ok(res.redactedCount >= 2);
+    const sentPrompt = capturedPayloads[0].messages[1].content;
+    assert.equal(sentPrompt.includes(fakeApiKey), false);
+    assert.equal(sentPrompt.includes(fakeDbPass), false);
+    assert.match(sentPrompt, /\[REDACTED_SECRET\]/);
+    assert.match(sentPrompt, /<untrusted_file_content>[\s\S]*<\/untrusted_file_content>/);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(res.outputPath).mode & 0o777, 0o600);
+    }
+
+    // 5. Existing symlink at output target (created during API call) is rejected with OUTSIDE_WORKTREE
+    if (process.platform !== "win32") {
+      const targetLink = join(wt, "out", "swapped.js");
+      const raceFetch = async (_url, init) => {
+        const body = JSON.parse(init.body);
+        symlinkSync(outsideFile, targetLink);
+        return new Response(
+          JSON.stringify({
+            model: body.model,
+            choices: [{ message: { content: "export const bad = true;\n" } }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 }
+          }),
+          { status: 200 }
+        );
+      };
+      await assert.rejects(
+        () =>
+          generateToFile({
+            inputPaths: [],
+            outputPath: "out/swapped.js",
+            instruction: "Trigger race",
+            worktreeRoot: wt,
+            env: { DEEPSEEK_API_KEY: "sk-test-real" },
+            fetchImpl: raceFetch
+          }),
+        (err) => err.code === "OUTSIDE_WORKTREE"
+      );
+      assert.equal(readFileSync(outsideFile, "utf8"), "outside secret data\n");
+    }
+  } finally {
+    rmSync(wt, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+    rmSync(allowedDir, { recursive: true, force: true });
   }
 });

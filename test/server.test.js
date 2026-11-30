@@ -220,6 +220,7 @@ test("handles deepseek_generate_to_file without leaking generated code and retur
 
 test("caps deepseek_analyze_files MCP output at 30 lines and surfaces MISSING_API_KEY cleanly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ds-mcp-cap-"));
+  execFileSync("git", ["init", "-b", "main", dir]);
   const logFile = join(dir, "big.log");
   writeFileSync(logFile, "line\n");
 

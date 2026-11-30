@@ -1,6 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -268,6 +278,60 @@ test("reports worktreeStatus.behindMain, supports decision deletion via null, an
     assert.deepEqual(fromWt.history, []);
     assert.equal(fromWt.historyTotal, 2);
     assert.deepEqual(fromWt.decisions, { script: "v2" });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("postHandoff enforces POSIX 0o700 on .git/multi-agent and 0o600 on board.json and HANDOFF.live.md", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+
+  const base = mkdtempSync(join(tmpdir(), "ds-board-perms-"));
+  const repo = join(base, "repo");
+  try {
+    execFileSync("git", ["init", "-b", "main", repo]);
+    execFileSync("git", ["-C", repo, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", repo, "config", "user.name", "Test"]);
+    execFileSync("git", ["-C", repo, "commit", "--allow-empty", "-m", "init"]);
+
+    await postHandoff({
+      repoPath: repo,
+      agent: "claude-code",
+      worktreeBranch: "main",
+      rev: 0,
+      changedFiles: ["src/board.js"],
+      contractsChanged: [],
+      nextTasks: []
+    });
+
+    const multiAgentDir = join(resolveGitCommonDir(repo), "multi-agent");
+    const boardJsonPath = join(multiAgentDir, "board.json");
+    const handoffMdPath = join(multiAgentDir, "HANDOFF.live.md");
+
+    assert.equal(statSync(multiAgentDir).mode & 0o777, 0o700);
+    assert.equal(statSync(boardJsonPath).mode & 0o777, 0o600);
+    assert.equal(statSync(handoffMdPath).mode & 0o777, 0o600);
+
+    // Even if directory/files previously had overly permissive modes, postHandoff tightens them
+    chmodSync(multiAgentDir, 0o755);
+    chmodSync(boardJsonPath, 0o644);
+    chmodSync(handoffMdPath, 0o644);
+
+    await postHandoff({
+      repoPath: repo,
+      agent: "antigravity",
+      worktreeBranch: "main",
+      rev: 1,
+      changedFiles: ["src/board.js"],
+      contractsChanged: [],
+      nextTasks: []
+    });
+
+    assert.equal(statSync(multiAgentDir).mode & 0o777, 0o700);
+    assert.equal(statSync(boardJsonPath).mode & 0o777, 0o600);
+    assert.equal(statSync(handoffMdPath).mode & 0o777, 0o600);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
