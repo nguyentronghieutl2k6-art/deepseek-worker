@@ -1,8 +1,7 @@
 import { createReadStream } from "node:fs";
-import { open, realpath, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { open } from "node:fs/promises";
 import readline from "node:readline";
-import { isSensitivePath } from "./sandbox.js";
+import { MAX_RAW_LOG_BYTES, validateReadPaths } from "./sandbox.js";
 
 const BINARY_PROBE_BYTES = 4096;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_500_000;
@@ -54,37 +53,12 @@ function renderEntry(entry) {
   return `[×${entry.count}] ${entry.line}`;
 }
 
-async function assertTextLogFile(rawPath) {
-  if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
-    throw createError("EMPTY_PATHS", "File path must be a non-empty string");
-  }
-
-  const requestedPath = resolve(rawPath);
-  if (
-    isSensitivePath(rawPath, { allowMultiAgentBoard: true }) ||
-    isSensitivePath(requestedPath, { allowMultiAgentBoard: true })
-  ) {
-    throw createError("SENSITIVE_PATH", `Blocked sensitive path: ${rawPath}`);
-  }
-
-  let realPath;
-  try {
-    realPath = await realpath(requestedPath);
-  } catch (err) {
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
-      throw createError("FILE_NOT_FOUND", `File not found: ${rawPath}`, err);
-    }
-    throw err;
-  }
-
-  if (isSensitivePath(realPath, { allowMultiAgentBoard: true })) {
-    throw createError("SENSITIVE_PATH", `Blocked symlink to sensitive path: ${rawPath}`);
-  }
-
-  const st = await stat(realPath);
-  if (!st.isFile()) {
-    throw createError("NOT_A_FILE", `Path is not a regular file: ${rawPath}`);
-  }
+async function assertTextLogFile(rawPath, safeMaxRawBytes) {
+  const [{ realPath, size }] = await validateReadPaths(
+    [rawPath],
+    safeMaxRawBytes,
+    { perFileMaxBytes: safeMaxRawBytes }
+  );
 
   const fh = await open(realPath, "r");
   try {
@@ -100,16 +74,21 @@ async function assertTextLogFile(rawPath) {
     await fh.close();
   }
 
-  return { realPath, rawBytes: st.size };
+  return { realPath, rawBytes: size };
 }
 
 export async function compressLogStream(filePath, opts = {}) {
   const {
     maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
-    contextLines = DEFAULT_CONTEXT_LINES
+    contextLines = DEFAULT_CONTEXT_LINES,
+    maxRawBytes = MAX_RAW_LOG_BYTES
   } = opts || {};
 
-  const { realPath, rawBytes } = await assertTextLogFile(filePath);
+  const safeMaxRawBytes =
+    Number.isFinite(maxRawBytes) && maxRawBytes >= 0
+      ? Math.trunc(maxRawBytes)
+      : MAX_RAW_LOG_BYTES;
+  const { realPath, rawBytes } = await assertTextLogFile(filePath, safeMaxRawBytes);
   const safeMaxBytes =
     Number.isFinite(maxOutputBytes) && maxOutputBytes >= 0
       ? Math.trunc(maxOutputBytes)

@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, truncateSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MAX_RAW_LOG_BYTES } from "../src/sandbox.js";
 import { normalizeLogSignature, compressLogStream } from "../src/log-compress.js";
 
 test("normalizeLogSignature replaces ISO/epoch timestamps, UUIDs, long hex, and standalone numbers", () => {
@@ -94,6 +95,19 @@ test("compressLogStream rejects binary files with BINARY_FILE_NOT_SUPPORTED, cap
     assert.equal(capped.totalLines, 200);
     assert.ok(capped.compressedBytes <= 450);
     assert.match(capped.compressedText, /truncated/i);
+
+    await assert.rejects(
+      () => compressLogStream(loudFile, { maxRawBytes: 100 }),
+      (err) => err.code === "INPUT_TOO_LARGE"
+    );
+
+    const oversizedFile = join(dir, "oversized.log");
+    writeFileSync(oversizedFile, "2026-11-30T08:00:00Z INFO valid log header line\n".repeat(120), "utf8");
+    truncateSync(oversizedFile, MAX_RAW_LOG_BYTES + 1);
+    await assert.rejects(
+      () => compressLogStream(oversizedFile),
+      (err) => err.code === "INPUT_TOO_LARGE"
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
