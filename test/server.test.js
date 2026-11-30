@@ -39,7 +39,7 @@ test("exposes all 4 spec tools over MCP protocol and handles round-trip calls & 
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
     assert.deepEqual(
       Object.keys(byName.deepseek_analyze_files.inputSchema.properties).sort(),
-      ["file_paths", "question", "thinking"]
+      ["file_paths", "max_lines", "question", "thinking"]
     );
     assert.deepEqual(
       Object.keys(byName.deepseek_generate_to_file.inputSchema.properties).sort(),
@@ -47,11 +47,11 @@ test("exposes all 4 spec tools over MCP protocol and handles round-trip calls & 
     );
     assert.deepEqual(
       Object.keys(byName.read_board.inputSchema.properties).sort(),
-      ["repo_path"]
+      ["history_limit", "repo_path"]
     );
     assert.deepEqual(
       Object.keys(byName.post_handoff.inputSchema.properties).sort(),
-      ["agent", "blockers", "changed_files", "contracts_changed", "next_tasks", "repo_path", "rev", "worktree_branch"]
+      ["agent", "blockers", "changed_files", "contracts_changed", "decisions", "next_tasks", "repo_path", "rev", "worktree_branch"]
     );
 
     const postRes = await client.callTool({
@@ -63,20 +63,32 @@ test("exposes all 4 spec tools over MCP protocol and handles round-trip calls & 
         rev: 0,
         changed_files: ["ui.tsx"],
         contracts_changed: [],
-        next_tasks: ["Add tests"]
+        next_tasks: ["Add tests"],
+        decisions: { voice: "am_fenrir:0.6,am_michael:0.4" }
       }
     });
     assert.equal(postRes.isError, undefined);
+    const postedPayload = JSON.parse(postRes.content[0].text);
+    assert.equal("history" in postedPayload, false);
+    assert.deepEqual(postedPayload.decisions, { voice: "am_fenrir:0.6,am_michael:0.4" });
 
-    const boardRes = await client.callTool({ name: "read_board", arguments: { repo_path: repo } });
+    const boardRes = await client.callTool({
+      name: "read_board",
+      arguments: { repo_path: repo, history_limit: 1 }
+    });
     const parsedBoard = JSON.parse(boardRes.content[0].text);
     assert.equal(parsedBoard.rev, 1);
+    assert.equal(parsedBoard.history.length, 1);
+    assert.equal(parsedBoard.historyTotal, 1);
+    assert.deepEqual(parsedBoard.decisions, { voice: "am_fenrir:0.6,am_michael:0.4" });
+    assert.equal(parsedBoard.worktreeStatus.behindMain, 0);
 
     const analyzeRes = await client.callTool({
       name: "deepseek_analyze_files",
-      arguments: { file_paths: [join(repo, "sample.log")], question: "Summarize warnings" }
+      arguments: { file_paths: [join(repo, "sample.log")], question: "Summarize warnings", max_lines: 60 }
     });
     assert.match(analyzeRes.content[0].text, /1 warning found/);
+    assert.match(analyzeRes.content[0].text, /\[usage: model=deepseek-flash in=10 out=8 time=\d+ms\]/);
 
     const errRes = await client.callTool({
       name: "deepseek_analyze_files",
@@ -274,7 +286,7 @@ test("cli entrypoint src/index.js speaks clean MCP JSON-RPC over stdio", async (
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
     assert.deepEqual(
       Object.keys(byName.deepseek_analyze_files.inputSchema.properties).sort(),
-      ["file_paths", "question", "thinking"]
+      ["file_paths", "max_lines", "question", "thinking"]
     );
     assert.deepEqual(
       Object.keys(byName.deepseek_generate_to_file.inputSchema.properties).sort(),
@@ -282,11 +294,11 @@ test("cli entrypoint src/index.js speaks clean MCP JSON-RPC over stdio", async (
     );
     assert.deepEqual(
       Object.keys(byName.read_board.inputSchema.properties).sort(),
-      ["repo_path"]
+      ["history_limit", "repo_path"]
     );
     assert.deepEqual(
       Object.keys(byName.post_handoff.inputSchema.properties).sort(),
-      ["agent", "blockers", "changed_files", "contracts_changed", "next_tasks", "repo_path", "rev", "worktree_branch"]
+      ["agent", "blockers", "changed_files", "contracts_changed", "decisions", "next_tasks", "repo_path", "rev", "worktree_branch"]
     );
 
     const boardRes = await client.callTool({

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -306,4 +307,70 @@ test("stripCodeFences and capLines handle edge cases cleanly", () => {
   const capped = capLines(sixLines, 4);
   assert.equal(capped.split("\n").length, 4);
   assert.match(capped, /truncated to 4 lines/);
+});
+
+test("analyzeFiles supports custom maxLines (capped at 150) and appends usage telemetry to usage.jsonl inside git repo", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "ds-usage-"));
+  execFileSync("git", ["init", "-b", "main", repo]);
+  const scriptFile = join(repo, "script.md");
+  writeFileSync(scriptFile, "Fact 1\nFact 2\n");
+
+  const eightyLines = Array.from({ length: 80 }, (_, i) => `Check ${i + 1}`).join("\n");
+  const twoHundredLines = Array.from({ length: 200 }, (_, i) => `Row ${i + 1}`).join("\n");
+  let callNum = 0;
+  const fakeFetch = async () => {
+    callNum += 1;
+    const text = callNum === 1 ? eightyLines : callNum === 2 ? twoHundredLines : "export const ok = true;";
+    return new Response(JSON.stringify({
+      model: "deepseek-flash",
+      choices: [{ message: { content: text } }],
+      usage: { prompt_tokens: 100 * callNum, completion_tokens: 50 * callNum, prompt_cache_hit_tokens: 20 }
+    }), { status: 200 });
+  };
+
+  try {
+    const res1 = await analyzeFiles({
+      filePaths: [scriptFile],
+      question: "Fact check",
+      maxLines: 80,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(res1.summary.split("\n").length, 80);
+    assert.equal(typeof res1.durationMs, "number");
+    assert.equal(res1.durationMs >= 0, true);
+
+    const res2 = await analyzeFiles({
+      filePaths: [scriptFile],
+      question: "Too many lines",
+      maxLines: 500,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(res2.summary.split("\n").length, 150);
+    assert.match(res2.summary, /truncated to 150 lines/);
+
+    const gen = await generateToFile({
+      inputPaths: [scriptFile],
+      outputPath: join(repo, "out.js"),
+      instruction: "Generate helper",
+      worktreeRoot: repo,
+      env: { DEEPSEEK_API_KEY: "sk-test-real" },
+      fetchImpl: fakeFetch
+    });
+    assert.equal(typeof gen.durationMs, "number");
+
+    const usagePath = join(repo, ".git", "multi-agent", "usage.jsonl");
+    const lines = readFileSync(usagePath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(lines.length, 3);
+    assert.equal(lines[0].tool, "deepseek_analyze_files");
+    assert.equal(lines[0].promptTokens, 100);
+    assert.equal(lines[0].completionTokens, 50);
+    assert.equal(lines[0].cachedTokens, 20);
+    assert.equal(lines[2].tool, "deepseek_generate_to_file");
+    assert.equal(lines[2].promptTokens, 300);
+    assert.equal(lines[2].outputBytes > 0, true);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });

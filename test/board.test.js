@@ -77,12 +77,14 @@ test("caps history at 20 entries and renders HANDOFF.live.md metadata", async ()
     execFileSync("git", ["-C", repo, "commit", "--allow-empty", "-m", "init"]);
 
     const empty = await readBoard(repo);
-    assert.deepEqual(empty, {
-      rev: 0,
-      updatedAt: null,
-      latest: null,
-      history: []
-    });
+    assert.equal(empty.rev, 0);
+    assert.equal(empty.updatedAt, null);
+    assert.deepEqual(empty.decisions, {});
+    assert.equal(empty.latest, null);
+    assert.deepEqual(empty.history, []);
+    assert.equal(empty.historyTotal, 0);
+    assert.equal(empty.worktreeStatus.branch, "main");
+    assert.equal(empty.worktreeStatus.behindMain, 0);
 
     for (let i = 0; i < 25; i++) {
       await postHandoff({
@@ -93,11 +95,23 @@ test("caps history at 20 entries and renders HANDOFF.live.md metadata", async ()
         changedFiles: [`file-${i}.js`],
         contractsChanged: [`contract-${i}`],
         nextTasks: [`task-${i}`],
+        ...(i === 0 ? { decisions: { channel_voice: "am_fenrir:0.6,am_michael:0.4", ep01_script: "v2" } } : {}),
         ...(i === 24 ? { blockers: ["waiting-on-api"] } : {})
       });
     }
 
-    const finalBoard = await readBoard(repo);
+    const compactBoard = await readBoard(repo);
+    assert.equal(compactBoard.rev, 25);
+    assert.equal(compactBoard.history.length, 2);
+    assert.equal(compactBoard.historyTotal, 20);
+    assert.equal(compactBoard.history[0].rev, 24);
+    assert.equal(compactBoard.history[1].rev, 25);
+    assert.deepEqual(compactBoard.decisions, {
+      channel_voice: "am_fenrir:0.6,am_michael:0.4",
+      ep01_script: "v2"
+    });
+
+    const finalBoard = await readBoard(repo, { historyLimit: 20 });
     assert.equal(finalBoard.rev, 25);
     assert.equal(finalBoard.history.length, 20);
     assert.equal(finalBoard.history[0].rev, 6);
@@ -109,6 +123,8 @@ test("caps history at 20 entries and renders HANDOFF.live.md metadata", async ()
       join(resolveGitCommonDir(repo), "multi-agent", "HANDOFF.live.md"),
       "utf8"
     );
+    assert.match(liveMd, /Pinned Decisions/);
+    assert.match(liveMd, /channel_voice.*am_fenrir:0\.6,am_michael:0\.4/);
     assert.match(liveMd, /25/);
     assert.match(liveMd, /agent-24/);
     assert.match(liveMd, /branch-24/);
@@ -199,6 +215,59 @@ test("serializes concurrent postHandoff calls across worktrees via board.lock an
     });
     assert.equal(afterStale.rev, 2);
     assert.equal(existsSync(lockPath), false);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("reports worktreeStatus.behindMain, supports decision deletion via null, and omits full history from postHandoff response", async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-board-behind-"));
+  const mainRepo = join(base, "main");
+  const uiWorktree = join(base, "wt-ui");
+  try {
+    execFileSync("git", ["init", "-b", "main", mainRepo]);
+    execFileSync("git", ["-C", mainRepo, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", mainRepo, "config", "user.name", "Test"]);
+    execFileSync("git", ["-C", mainRepo, "commit", "--allow-empty", "-m", "init"]);
+    execFileSync("git", ["-C", mainRepo, "worktree", "add", "-b", "feat/ui", uiWorktree]);
+
+    // Advance main by 3 commits while wt-ui stays behind
+    execFileSync("git", ["-C", mainRepo, "commit", "--allow-empty", "-m", "m1"]);
+    execFileSync("git", ["-C", mainRepo, "commit", "--allow-empty", "-m", "m2"]);
+    execFileSync("git", ["-C", mainRepo, "commit", "--allow-empty", "-m", "m3"]);
+
+    const posted1 = await postHandoff({
+      repoPath: mainRepo,
+      agent: "claude-code",
+      worktreeBranch: "main",
+      rev: 0,
+      changedFiles: ["a.md"],
+      contractsChanged: [],
+      nextTasks: ["rebase"],
+      decisions: { script: "v2", temp_flag: "yes" }
+    });
+    assert.equal("history" in posted1, false);
+    assert.deepEqual(posted1.decisions, { script: "v2", temp_flag: "yes" });
+
+    const posted2 = await postHandoff({
+      repoPath: mainRepo,
+      agent: "claude-code",
+      worktreeBranch: "main",
+      rev: 1,
+      changedFiles: [],
+      contractsChanged: [],
+      nextTasks: [],
+      decisions: { temp_flag: null }
+    });
+    assert.deepEqual(posted2.decisions, { script: "v2" });
+
+    const fromWt = await readBoard(uiWorktree, { historyLimit: 0 });
+    assert.equal(fromWt.worktreeStatus.branch, "feat/ui");
+    assert.equal(fromWt.worktreeStatus.baseBranch, "main");
+    assert.equal(fromWt.worktreeStatus.behindMain, 3);
+    assert.deepEqual(fromWt.history, []);
+    assert.equal(fromWt.historyTotal, 2);
+    assert.deepEqual(fromWt.decisions, { script: "v2" });
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

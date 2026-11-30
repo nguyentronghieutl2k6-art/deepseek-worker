@@ -1,10 +1,12 @@
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { resolveGitCommonDir } from "./board.js";
 import { isSensitivePath, validateReadPaths, validateWritePath } from "./sandbox.js";
 
 const DEFAULT_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_MODEL = "deepseek-flash";
 const DEFAULT_MAX_SUMMARY_LINES = 30;
+const MAX_SUMMARY_LINES_CEILING = 150;
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 const PLACEHOLDER_KEY_PATTERNS = [
@@ -225,21 +227,77 @@ function countLines(text) {
   return withoutTrailingNewline.split(/\r?\n/).length;
 }
 
+function resolveMaxSummaryLines(maxLines) {
+  if (typeof maxLines !== "number" || !Number.isFinite(maxLines) || maxLines <= 0) {
+    return DEFAULT_MAX_SUMMARY_LINES;
+  }
+  return Math.min(Math.max(1, Math.floor(maxLines)), MAX_SUMMARY_LINES_CEILING);
+}
+
+async function appendUsageLog(repoHintPath, record, env = process.env) {
+  try {
+    let usagePath = null;
+    if (typeof env?.DEEPSEEK_USAGE_LOG === "string" && env.DEEPSEEK_USAGE_LOG.trim().length > 0) {
+      usagePath = resolve(env.DEEPSEEK_USAGE_LOG.trim());
+    } else if (repoHintPath) {
+      const commonDir = resolveGitCommonDir(repoHintPath);
+      usagePath = join(commonDir, "multi-agent", "usage.jsonl");
+    }
+    if (!usagePath) {
+      return;
+    }
+    await mkdir(dirname(usagePath), { recursive: true });
+    await appendFile(usagePath, `${JSON.stringify(record)}\n`, "utf8");
+  } catch {
+    // Telemetry must never fail the primary tool call
+  }
+}
+
+function buildUsageRecord({ tool, model, thinking, durationMs, inputBytes, outputBytes, usage }) {
+  const promptTokens = typeof usage?.prompt_tokens === "number" ? usage.prompt_tokens : 0;
+  const completionTokens = typeof usage?.completion_tokens === "number" ? usage.completion_tokens : 0;
+  const cachedTokens =
+    typeof usage?.prompt_cache_hit_tokens === "number"
+      ? usage.prompt_cache_hit_tokens
+      : typeof usage?.prompt_tokens_details?.cached_tokens === "number"
+        ? usage.prompt_tokens_details.cached_tokens
+        : 0;
+  const totalTokens =
+    typeof usage?.total_tokens === "number"
+      ? usage.total_tokens
+      : promptTokens + completionTokens;
+  return {
+    ts: new Date().toISOString(),
+    tool,
+    model,
+    thinking: Boolean(thinking),
+    durationMs,
+    inputBytes,
+    ...(typeof outputBytes === "number" ? { outputBytes } : {}),
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    totalTokens
+  };
+}
+
 export async function analyzeFiles({
   filePaths,
   question,
   thinking = false,
+  maxLines = DEFAULT_MAX_SUMMARY_LINES,
   env = process.env,
   fetchImpl = globalThis.fetch
 } = {}) {
   const validated = await validateReadPaths(filePaths);
   const filesContext = await buildFilesContext(validated);
+  const inputBytes = validated.reduce((sum, item) => sum + item.size, 0);
+  const effectiveMaxLines = resolveMaxSummaryLines(maxLines);
 
   const messages = [
     {
       role: "system",
-      content:
-        "You are a concise technical analyst. Analyze the provided files and answer the question accurately in at most 30 lines. Cite concrete file names and line details when relevant."
+      content: `You are a concise technical analyst. Analyze the provided files and answer the question accurately in at most ${effectiveMaxLines} lines. Cite concrete file names and line details when relevant.`
     },
     {
       role: "user",
@@ -247,10 +305,27 @@ export async function analyzeFiles({
     }
   ];
 
+  const startedAt = Date.now();
   const res = await callDeepSeek({ messages, thinking, env, fetchImpl });
+  const durationMs = Date.now() - startedAt;
+
+  await appendUsageLog(
+    dirname(validated[0].realPath),
+    buildUsageRecord({
+      tool: "deepseek_analyze_files",
+      model: res.model,
+      thinking,
+      durationMs,
+      inputBytes,
+      usage: res.usage
+    }),
+    env
+  );
 
   return {
-    summary: capLines(res.content, DEFAULT_MAX_SUMMARY_LINES),
+    summary: capLines(res.content, effectiveMaxLines),
+    maxLines: effectiveMaxLines,
+    durationMs,
     model: res.model,
     filesRead: validated.map((item) => item.realPath),
     usage: res.usage
@@ -273,14 +348,21 @@ export async function generateToFile({
   const { realWorktreeRoot } = await validateWritePath(outputPath, worktreeRoot);
 
   let filesContext = "";
+  let inputBytes = 0;
   if (inputPaths.length > 0) {
     const resolvedInputs = inputPaths.map((p) => {
-      if (typeof p === "string" && p.trim().length > 0 && !isAbsolute(p) && !isSensitivePath(p)) {
+      if (
+        typeof p === "string" &&
+        p.trim().length > 0 &&
+        !isAbsolute(p) &&
+        !isSensitivePath(p, { allowMultiAgentBoard: true })
+      ) {
         return resolve(realWorktreeRoot, p);
       }
       return p;
     });
     const validatedInputs = await validateReadPaths(resolvedInputs);
+    inputBytes = validatedInputs.reduce((sum, item) => sum + item.size, 0);
     filesContext = await buildFilesContext(validatedInputs);
   }
 
@@ -304,7 +386,9 @@ export async function generateToFile({
     }
   ];
 
+  const startedAt = Date.now();
   const res = await callDeepSeek({ messages, thinking, env, fetchImpl });
+  const durationMs = Date.now() - startedAt;
   const cleaned = stripCodeFences(res.content);
 
   const { resolvedOutputPath } = await validateWritePath(outputPath, worktreeRoot);
@@ -324,10 +408,27 @@ export async function generateToFile({
     throw err;
   }
 
+  const byteCount = Buffer.byteLength(cleaned, "utf8");
+
+  await appendUsageLog(
+    realWorktreeRoot,
+    buildUsageRecord({
+      tool: "deepseek_generate_to_file",
+      model: res.model,
+      thinking,
+      durationMs,
+      inputBytes,
+      outputBytes: byteCount,
+      usage: res.usage
+    }),
+    env
+  );
+
   return {
     outputPath: resolvedOutputPath,
     lineCount: countLines(cleaned),
-    byteCount: Buffer.byteLength(cleaned, "utf8"),
+    byteCount,
+    durationMs,
     model: res.model,
     usage: res.usage
   };

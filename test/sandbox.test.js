@@ -211,3 +211,45 @@ test("resolves dangling relative symlinks against realpath of symlinked parent d
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("allows reading .git/multi-agent board artifacts while still blocking writes and other .git files", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-sbx-board-"));
+  const multiAgentDir = join(dir, ".git", "multi-agent");
+  mkdirSync(multiAgentDir, { recursive: true });
+  const handoffMd = join(multiAgentDir, "HANDOFF.live.md");
+  const boardJson = join(multiAgentDir, "board.json");
+  const usageJsonl = join(multiAgentDir, "usage.jsonl");
+  const gitConfig = join(dir, ".git", "config");
+  const nestedBoard = join(multiAgentDir, "sub", "board.json");
+  mkdirSync(join(multiAgentDir, "sub"), { recursive: true });
+  writeFileSync(handoffMd, "# Handoff\n");
+  writeFileSync(boardJson, "{}\n");
+  writeFileSync(usageJsonl, "{}\n");
+  writeFileSync(gitConfig, "[core]\n");
+  writeFileSync(nestedBoard, "{}\n");
+
+  try {
+    const ok = await validateReadPaths([handoffMd, boardJson, usageJsonl]);
+    assert.equal(ok.length, 3);
+
+    await assert.rejects(
+      () => validateReadPaths([gitConfig]),
+      (err) => err.code === "SENSITIVE_PATH"
+    );
+    await assert.rejects(
+      () => validateReadPaths([nestedBoard]),
+      (err) => err.code === "SENSITIVE_PATH"
+    );
+    // Writing directly to .git/multi-agent/* must stay blocked
+    await assert.rejects(
+      () => validateWritePath(handoffMd, dir),
+      (err) => err.code === "SENSITIVE_PATH"
+    );
+    await assert.rejects(
+      () => validateWritePath(boardJson, dir),
+      (err) => err.code === "SENSITIVE_PATH"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

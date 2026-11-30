@@ -16,6 +16,12 @@ const EXACT_SENSITIVE_NAMES = new Set([
   "id_ed25519"
 ]);
 
+const ALLOWED_MULTI_AGENT_FILES = new Set([
+  "handoff.live.md",
+  "board.json",
+  "usage.jsonl"
+]);
+
 const MAX_SYMLINK_HOPS = 40;
 
 function createError(code, message, cause) {
@@ -24,7 +30,7 @@ function createError(code, message, cause) {
   return err;
 }
 
-export function isSensitivePath(filePath) {
+export function isSensitivePath(filePath, { allowMultiAgentBoard = false } = {}) {
   if (typeof filePath !== "string" || filePath.length === 0) {
     return false;
   }
@@ -34,9 +40,16 @@ export function isSensitivePath(filePath) {
     return false;
   }
 
-  for (const segment of segments) {
-    if (segment.toLowerCase() === ".git") {
-      return true;
+  for (let i = 0; i < segments.length; i += 1) {
+    if (segments[i].toLowerCase() === ".git") {
+      const isAllowedBoardFile =
+        allowMultiAgentBoard &&
+        segments.length === i + 3 &&
+        segments[i + 1].toLowerCase() === "multi-agent" &&
+        ALLOWED_MULTI_AGENT_FILES.has(segments[i + 2].toLowerCase());
+      if (!isAllowedBoardFile) {
+        return true;
+      }
     }
   }
 
@@ -68,7 +81,10 @@ export async function validateReadPaths(filePaths, maxBytes = MAX_INPUT_BYTES) {
     }
 
     const requestedPath = resolve(rawPath);
-    if (isSensitivePath(rawPath) || isSensitivePath(requestedPath)) {
+    if (
+      isSensitivePath(rawPath, { allowMultiAgentBoard: true }) ||
+      isSensitivePath(requestedPath, { allowMultiAgentBoard: true })
+    ) {
       throw createError("SENSITIVE_PATH", `Blocked sensitive path: ${rawPath}`);
     }
 
@@ -82,7 +98,7 @@ export async function validateReadPaths(filePaths, maxBytes = MAX_INPUT_BYTES) {
       throw err;
     }
 
-    if (isSensitivePath(realPath)) {
+    if (isSensitivePath(realPath, { allowMultiAgentBoard: true })) {
       throw createError("SENSITIVE_PATH", `Blocked symlink to sensitive path: ${rawPath}`);
     }
 
