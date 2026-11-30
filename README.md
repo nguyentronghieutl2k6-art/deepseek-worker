@@ -1,5 +1,7 @@
 # deepseek-worker (v2.2)
 
+🌐 **Tiếng Việt** | [English](./README.en.md)
+
 MCP Server chạy qua `stdio` giúp phối hợp an toàn giữa **Claude Code**, **Google Antigravity** và **DeepSeek API** (`deepseek-flash` nhanh & `deepseek-v4-pro` suy luận sâu) trên nhiều **Git Worktree** — giữ gọn ngữ cảnh gói cá nhân, nén log luồng tới 50 MB, lập bản đồ mã nguồn cục bộ tốn \$0, đồng bộ trạng thái xuyên nhánh không xung đột và tuân thủ nghiêm ngặt Điều khoản dịch vụ (ToS).
 
 ## Tại sao cần `deepseek-worker`?
