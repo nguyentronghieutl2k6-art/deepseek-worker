@@ -4,20 +4,6 @@
 # and ~/.claude are never visible inside the MCP server mount namespace.
 set -euo pipefail
 
-if ! command -v bwrap >/dev/null 2>&1; then
-  echo "[deepseek-worker] Error: bubblewrap (bwrap) is not installed or not in PATH." >&2
-  echo "Install it via your Linux package manager (e.g. apt/pacman/dnf install bubblewrap)." >&2
-  exit 1
-fi
-
-NODE_BIN="$(command -v node || true)"
-if [[ -z "${NODE_BIN}" ]]; then
-  echo "[deepseek-worker] Error: node is not installed or not in PATH." >&2
-  exit 1
-fi
-NODE_REAL="$(readlink -f "${NODE_BIN}")"
-NODE_PREFIX_DIR="$(dirname -- "$(dirname -- "${NODE_REAL}")")"
-
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 WORKER_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
@@ -34,6 +20,31 @@ fi
 WORKSPACE_DIR="$(cd -- "${WORKSPACE_ARG}" && pwd -P)"
 
 HOME="${HOME:-/tmp/deepseek-home}"
+if [[ -d "$HOME" ]]; then
+  REAL_HOME="$(cd -- "$HOME" && pwd -P)"
+else
+  REAL_HOME="${HOME%/}"
+  REAL_HOME="${REAL_HOME:-/}"
+fi
+
+if [[ "${WORKSPACE_DIR}" == "/" || "${WORKSPACE_DIR}" == "${REAL_HOME}" || "${REAL_HOME}/" == "${WORKSPACE_DIR}/"* ]]; then
+  echo "[deepseek-worker] Error: refusing to mount root, HOME, or an ancestor of HOME as workspace: ${WORKSPACE_DIR}" >&2
+  exit 2
+fi
+
+if ! command -v bwrap >/dev/null 2>&1; then
+  echo "[deepseek-worker] Error: bubblewrap (bwrap) is not installed or not in PATH." >&2
+  echo "Install it via your Linux package manager (e.g. apt/pacman/dnf install bubblewrap)." >&2
+  exit 1
+fi
+
+NODE_BIN="$(command -v node || true)"
+if [[ -z "${NODE_BIN}" ]]; then
+  echo "[deepseek-worker] Error: node is not installed or not in PATH." >&2
+  exit 1
+fi
+NODE_REAL="$(readlink -f "${NODE_BIN}")"
+NODE_PREFIX_DIR="$(dirname -- "$(dirname -- "${NODE_REAL}")")"
 
 BWRAP_ARGS=(
   --unshare-pid
@@ -46,6 +57,10 @@ BWRAP_ARGS=(
   --tmpfs "$HOME"
   --ro-bind /usr /usr
 )
+
+if [[ "${REAL_HOME}" != "${HOME}" ]]; then
+  BWRAP_ARGS+=(--tmpfs "${REAL_HOME}")
+fi
 
 # Mount essential POSIX runtime directories when present on the host distro
 # (handles Arch Linux, Debian/Ubuntu, and Fedora/RHEL layouts cleanly).
@@ -68,21 +83,35 @@ for tls_dir in /etc/ssl /etc/ca-certificates /etc/pki; do
   fi
 done
 
-# If Node.js is installed outside /usr (e.g. nvm, fnm, volta, /opt), mount only its version prefix read-only.
-case "${NODE_PREFIX_DIR}" in
-  ""|"/"|"${HOME}"|"/usr"|"/usr/"*)
+# If Node.js is installed outside /usr and /bin, mount only its version prefix read-only when safe;
+# otherwise fall back to mounting just the node binary itself so ~/.local or $HOME is never exposed.
+case "${NODE_REAL}" in
+  "/usr/"*|"/bin/"*)
     ;;
   *)
-    if [[ -d "${NODE_PREFIX_DIR}" ]]; then
-      BWRAP_ARGS+=(--ro-bind "${NODE_PREFIX_DIR}" "${NODE_PREFIX_DIR}")
-    fi
+    case "${NODE_PREFIX_DIR}" in
+      ""|"/"|"${HOME}"|"${REAL_HOME}"|"${HOME}/.local"|"${REAL_HOME}/.local"|"/usr"|"/usr/"*|"/bin"|"/bin/"*)
+        BWRAP_ARGS+=(--ro-bind "${NODE_REAL}" "${NODE_REAL}")
+        ;;
+      *)
+        if [[ -d "${NODE_PREFIX_DIR}" ]]; then
+          BWRAP_ARGS+=(--ro-bind "${NODE_PREFIX_DIR}" "${NODE_PREFIX_DIR}")
+        else
+          BWRAP_ARGS+=(--ro-bind "${NODE_REAL}" "${NODE_REAL}")
+        fi
+        ;;
+    esac
     ;;
 esac
 
-# Mount deepseek-worker read-only and only the explicitly selected workspace read-write.
+# Mount the explicitly selected workspace read-write first, then mount deepseek-worker read-only
+# so a nested worker directory remains read-only (unless the workspace is deepseek-worker itself).
+BWRAP_ARGS+=(--bind "${WORKSPACE_DIR}" "${WORKSPACE_DIR}")
+if [[ "${WORKSPACE_DIR}" != "${WORKER_DIR}" ]]; then
+  BWRAP_ARGS+=(--ro-bind "${WORKER_DIR}" "${WORKER_DIR}")
+fi
+
 BWRAP_ARGS+=(
-  --ro-bind "${WORKER_DIR}" "${WORKER_DIR}"
-  --bind "${WORKSPACE_DIR}" "${WORKSPACE_DIR}"
   --chdir "${WORKSPACE_DIR}"
   --setenv HOME "$HOME"
   --setenv DEEPSEEK_OS_SANDBOX bwrap

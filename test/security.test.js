@@ -2,10 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   accessSync,
+  chmodSync,
   constants,
+  copyFileSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync
@@ -312,4 +315,137 @@ test("Strict Mode & bwrap wrapper: fails closed with OS_SANDBOX_REQUIRED and val
   assert.match(scriptText, /--die-with-parent/);
   assert.match(scriptText, /DEEPSEEK_OS_SANDBOX/);
   assert.match(scriptText, /DEEPSEEK_ALLOWED_READ_ROOTS/);
+});
+
+test("run-bwrap.sh rejects /, HOME, and ancestors of HOME, keeps nested worker read-only, and never mounts ~/.local for node", { skip: process.platform === "win32" }, () => {
+  const sandboxTmp = mkdtempSync(join(tmpdir(), "ds-bwrap-test-"));
+  try {
+    const fakeHomeParent = join(sandboxTmp, "homes");
+    const fakeHome = join(fakeHomeParent, "alice");
+    const projectDir = join(fakeHome, "projects", "app");
+    mkdirSync(projectDir, { recursive: true });
+
+    // 1. Reject /, $HOME, and ancestor of $HOME regardless of bwrap availability
+    for (const badWorkspace of ["/", fakeHome, fakeHomeParent]) {
+      const res = spawnSync("bash", [BWRAP_SCRIPT, badWorkspace], {
+        env: {
+          PATH: "/usr/bin:/bin",
+          HOME: fakeHome
+        },
+        encoding: "utf8"
+      });
+      assert.notEqual(res.status, 0, `Expected rejection for workspace: ${badWorkspace}`);
+      assert.match(res.stderr, /refusing to mount|workspace/i);
+    }
+
+    // Helper: run a copy of run-bwrap.sh with a stub bwrap that echoes argv one-per-line
+    const stubBin = join(sandboxTmp, "stub-bin");
+    mkdirSync(stubBin, { recursive: true });
+    const stubBwrap = join(stubBin, "bwrap");
+    writeFileSync(stubBwrap, "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n");
+    chmodSync(stubBwrap, 0o755);
+
+    // 2. When WORKER_DIR is nested inside WORKSPACE_DIR, --bind WORKSPACE must precede --ro-bind WORKER
+    const nestedParent = join(fakeHome, "monorepo");
+    const nestedWorker = join(nestedParent, "tools", "deepseek-worker");
+    mkdirSync(join(nestedWorker, "scripts"), { recursive: true });
+    const copiedScript = join(nestedWorker, "scripts", "run-bwrap.sh");
+    copyFileSync(BWRAP_SCRIPT, copiedScript);
+    chmodSync(copiedScript, 0o755);
+
+    const realNestedParent = realpathSync(nestedParent);
+    const realNestedWorker = realpathSync(nestedWorker);
+
+    const orderRun = spawnSync("bash", [copiedScript, nestedParent], {
+      env: {
+        PATH: `${stubBin}:${process.env.PATH || "/usr/bin:/bin"}`,
+        HOME: fakeHome
+      },
+      encoding: "utf8"
+    });
+    assert.equal(orderRun.status, 0, `Unexpected error: ${orderRun.stderr}`);
+    const orderLines = orderRun.stdout.trim().split("\n");
+    const bindWsIdx = orderLines.findIndex(
+      (line, i) => line === "--bind" && orderLines[i + 1] === realNestedParent
+    );
+    const roWorkerIdx = orderLines.findIndex(
+      (line, i) => line === "--ro-bind" && orderLines[i + 1] === realNestedWorker
+    );
+    assert.ok(bindWsIdx >= 0, "Expected --bind for workspace");
+    assert.ok(roWorkerIdx >= 0, "Expected --ro-bind for nested worker");
+    assert.ok(
+      bindWsIdx < roWorkerIdx,
+      `Expected workspace --bind (${bindWsIdx}) before nested worker --ro-bind (${roWorkerIdx})`
+    );
+
+    // 3. When node is in $HOME/.local/bin/node, mount only the binary (never $HOME/.local)
+    const localBin = join(fakeHome, ".local", "bin");
+    mkdirSync(localBin, { recursive: true });
+    const localNode = join(localBin, "node");
+    writeFileSync(localNode, "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(localNode, 0o755);
+    const realLocalNode = realpathSync(localNode);
+    const realDotLocal = realpathSync(join(fakeHome, ".local"));
+
+    const localNodeRun = spawnSync("bash", [BWRAP_SCRIPT, projectDir], {
+      env: {
+        PATH: `${localBin}:${stubBin}:/usr/bin:/bin`,
+        HOME: fakeHome
+      },
+      encoding: "utf8"
+    });
+    assert.equal(localNodeRun.status, 0, `Unexpected error: ${localNodeRun.stderr}`);
+    const localNodeArgs = localNodeRun.stdout.trim().split("\n");
+    assert.equal(
+      localNodeArgs.some((line, i) => line === "--ro-bind" && localNodeArgs[i + 1] === realDotLocal),
+      false,
+      "Must never mount ~/.local directory into bwrap"
+    );
+    assert.equal(
+      localNodeArgs.some(
+        (line, i) =>
+          line === "--ro-bind" &&
+          localNodeArgs[i + 1] === realLocalNode &&
+          localNodeArgs[i + 2] === realLocalNode
+      ),
+      true,
+      "Must mount the ~/.local/bin/node binary directly"
+    );
+
+    // 4. When node is in $HOME/bin/node, mount only the binary (never $HOME)
+    const homeBin = join(fakeHome, "bin");
+    mkdirSync(homeBin, { recursive: true });
+    const homeNode = join(homeBin, "node");
+    writeFileSync(homeNode, "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(homeNode, 0o755);
+    const realHomeNode = realpathSync(homeNode);
+    const realFakeHome = realpathSync(fakeHome);
+
+    const homeNodeRun = spawnSync("bash", [BWRAP_SCRIPT, projectDir], {
+      env: {
+        PATH: `${homeBin}:${stubBin}:/usr/bin:/bin`,
+        HOME: fakeHome
+      },
+      encoding: "utf8"
+    });
+    assert.equal(homeNodeRun.status, 0, `Unexpected error: ${homeNodeRun.stderr}`);
+    const homeNodeArgs = homeNodeRun.stdout.trim().split("\n");
+    assert.equal(
+      homeNodeArgs.some((line, i) => line === "--ro-bind" && homeNodeArgs[i + 1] === realFakeHome),
+      false,
+      "Must never mount $HOME directory into bwrap"
+    );
+    assert.equal(
+      homeNodeArgs.some(
+        (line, i) =>
+          line === "--ro-bind" &&
+          homeNodeArgs[i + 1] === realHomeNode &&
+          homeNodeArgs[i + 2] === realHomeNode
+      ),
+      true,
+      "Must mount the ~/bin/node binary directly"
+    );
+  } finally {
+    rmSync(sandboxTmp, { recursive: true, force: true });
+  }
 });

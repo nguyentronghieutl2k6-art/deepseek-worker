@@ -116,7 +116,7 @@ Xem [SECURITY.md](./SECURITY.md) để đọc đầy đủ Threat Model (ranh gi
 
 - **Không bọc CLI gói cá nhân:** Không tự động chạy `agy -p` hay `claude -p`.
 - **Phòng thủ nhiều lớp (v2.3):** Khóa biên đọc trong 1 Git repo (hoặc `worktree_root` / `DEEPSEEK_ALLOWED_READ_ROOTS`), chặn file/thư mục nhạy cảm (`.env`, `.credentials.json`, `oauth_creds.json`, `.ssh`, `.aws`, `.gemini/config`, `.claude`, `/etc`, v.v.), chặn ghi vào mục tiêu RCE (`package.json`, `.husky/**`, `.github/workflows/**`) và symlink, tự che bí mật nội dòng trước khi gửi API (`redact_secrets: true`), ép `DEEPSEEK_BASE_URL` chỉ dùng HTTPS (ngoại lệ loopback), bọc nội dung file chống prompt injection, và hỗ trợ cô lập Linux `bubblewrap` Whitelist `$HOME` qua `scripts/run-bwrap.sh` kèm Strict Mode (`DEEPSEEK_REQUIRE_OS_SANDBOX=1`).
-- **Kiểm thử tự động:** `npm test` (75 bài kiểm thử gồm Git Worktree thật, symlink, khóa biên sandbox, che bí mật nội dòng, chuỗi kiểm thử bảo mật đầu-cuối, nén log luồng, `repo_map`, định tuyến model/preset, giao thức MCP qua `InMemoryTransport` + `StdioClientTransport` và trình cài đặt).
+- **Kiểm thử tự động:** `npm test` (76 bài kiểm thử gồm Git Worktree thật, symlink, khóa biên sandbox, che bí mật nội dòng, chuỗi kiểm thử bảo mật đầu-cuối, nén log luồng, `repo_map`, định tuyến model/preset, giao thức MCP qua `InMemoryTransport` + `StdioClientTransport` và trình cài đặt).
 
 ## Giấy phép
 

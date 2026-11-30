@@ -116,7 +116,7 @@ See [SECURITY.md](./SECURITY.md) for the full threat model (application vs. OS/k
 
 - **No personal-plan CLI wrapping:** Never automates or wraps `agy -p` or `claude -p`.
 - **Defense-in-depth sandbox (v2.3):** Confines reads to a single Git repository (or `worktree_root` / `DEEPSEEK_ALLOWED_READ_ROOTS`), blocks sensitive credentials/system paths (`.env`, `.credentials.json`, `oauth_creds.json`, `.ssh`, `.aws`, `.gemini/config`, `.claude`, `/etc`, etc.), blocks writes to protected RCE paths (`package.json`, `.husky/**`, `.github/workflows/**`) and symlinks, redacts inline secrets before API calls (`redact_secrets: true`), enforces HTTPS-only `DEEPSEEK_BASE_URL` (with loopback exception), wraps untrusted file contents against prompt injection, and supports optional Linux `bubblewrap` Whitelist `$HOME` isolation via `scripts/run-bwrap.sh` plus fail-closed `DEEPSEEK_REQUIRE_OS_SANDBOX=1` Strict Mode.
-- **Automated test suite:** `npm test` (75 tests covering real Git Worktrees, symlinks, sandbox boundaries, inline secret redaction, end-to-end security attack chains, streaming log deduplication, `repo_map`, model/preset routing, MCP protocol over `InMemoryTransport` + `StdioClientTransport`, and the installer).
+- **Automated test suite:** `npm test` (76 tests covering real Git Worktrees, symlinks, sandbox boundaries, inline secret redaction, end-to-end security attack chains, streaming log deduplication, `repo_map`, model/preset routing, MCP protocol over `InMemoryTransport` + `StdioClientTransport`, and the installer).
 
 ## License
 
