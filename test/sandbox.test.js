@@ -1,12 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, symlinkSync, mkdirSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, symlinkSync, mkdirSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import {
   MAX_INPUT_BYTES,
   MAX_RAW_LOG_BYTES,
+  isProtectedWritePath,
   isSensitivePath,
+  parseAllowedReadRoots,
+  resolveGitToplevel,
   validateReadPaths,
   validateWritePath
 } from "../src/sandbox.js";
@@ -302,5 +306,237 @@ test("validateReadPaths enforces optional perFileMaxBytes while preserving 2-arg
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isSensitivePath blocks expanded credential dirs, system roots, and secret files while allowing scratch/worktrees and normal project files", () => {
+  for (const sensitive of [
+    "credentials.json",
+    "/repo/credentials.json",
+    "/home/u/.ssh/id_rsa",
+    "/home/u/.ssh/config",
+    "/home/u/.aws/credentials",
+    "/home/u/.gnupg/secring.gpg",
+    "/home/u/.kube/config",
+    "/home/u/.docker/config.json",
+    "/home/u/.password-store/work.gpg",
+    "/home/u/.gemini/config/mcp_config.json",
+    "/home/u/.gemini/antigravity/brain/session-1/notes.md",
+    "/home/u/.claude/settings.json",
+    "/home/u/.config/gcloud/application_default_credentials.json",
+    "/home/u/.config/gh/hosts.yml",
+    "/home/u/.config/op/config",
+    "/etc/passwd",
+    "/private/etc/hosts",
+    "/proc/self/environ",
+    "/sys/class/net",
+    "/dev/null",
+    "/boot/grub/grub.cfg",
+    "/root/.bashrc",
+    "c:/windows/win.ini",
+    "C:\\Windows\\System32\\drivers\\etc\\hosts",
+    "/repo/.pypirc",
+    "/repo/.pgpass",
+    "/repo/.my.cnf",
+    "client_secret_123.json",
+    "/repo/client_secret.json",
+    "service-account-prod.json",
+    "/repo/service-account.json",
+    "cert.p12",
+    "cert.pfx",
+    "vault.kdbx",
+    "app.keystore",
+    "trust.jks"
+  ]) {
+    assert.equal(isSensitivePath(sensitive), true, `expected sensitive: ${sensitive}`);
+  }
+
+  for (const safe of [
+    "/home/u/.gemini/antigravity/scratch/app/src/index.js",
+    "/home/u/.gemini/antigravity/worktrees/app/feat/a.js",
+    "config.json",
+    "/repo/config.json",
+    "tsconfig.json",
+    "migrations/001_init.sql",
+    "/repo/etc/config.json",
+    "/repo/dev/server.js",
+    "/repo/root/index.js",
+    ".env.example",
+    ".env.sample",
+    ".env.template"
+  ]) {
+    assert.equal(isSensitivePath(safe), false, `expected safe: ${safe}`);
+  }
+});
+
+test("validateReadPaths enforces allowedRoots (with symlink escape check) and parseAllowedReadRoots validates env roots", async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-roots-"));
+  const wtA = join(base, "wtA");
+  const wtB = join(base, "wtB");
+  const outside = join(base, "outside");
+  mkdirSync(wtA);
+  mkdirSync(wtB);
+  mkdirSync(outside);
+
+  const fileInA = join(wtA, "a.js");
+  const fileInB = join(wtB, "b.js");
+  const fileOutside = join(outside, "secret.txt");
+  writeFileSync(fileInA, "const a = 1;\n");
+  writeFileSync(fileInB, "const b = 2;\n");
+  writeFileSync(fileOutside, "outside\n");
+  symlinkSync(fileOutside, join(wtA, "escape.txt"));
+
+  try {
+    const okSingle = await validateReadPaths([fileInA], MAX_INPUT_BYTES, {
+      allowedRoots: [wtA]
+    });
+    assert.equal(okSingle.length, 1);
+
+    await assert.rejects(
+      () => validateReadPaths([fileOutside], MAX_INPUT_BYTES, { allowedRoots: [wtA] }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+
+    await assert.rejects(
+      () =>
+        validateReadPaths([join(wtA, "escape.txt")], MAX_INPUT_BYTES, {
+          allowedRoots: [wtA]
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+
+    const parsedEmpty = await parseAllowedReadRoots({});
+    assert.deepEqual(parsedEmpty, []);
+
+    const parsed = await parseAllowedReadRoots({
+      DEEPSEEK_ALLOWED_READ_ROOTS: `${wtA}${delimiter}${wtB}`
+    });
+    assert.deepEqual(parsed, [realpathSync(wtA), realpathSync(wtB)]);
+
+    const okMulti = await validateReadPaths([fileInA, fileInB], MAX_INPUT_BYTES, {
+      allowedRoots: parsed
+    });
+    assert.equal(okMulti.length, 2);
+
+    await assert.rejects(
+      () =>
+        parseAllowedReadRoots({
+          DEEPSEEK_ALLOWED_READ_ROOTS: join(base, "missing-dir")
+        }),
+      (err) => err.code === "INVALID_ALLOWED_ROOT"
+    );
+
+    await assert.rejects(
+      () =>
+        parseAllowedReadRoots({
+          DEEPSEEK_ALLOWED_READ_ROOTS: fileInA
+        }),
+      (err) => err.code === "INVALID_ALLOWED_ROOT"
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("validateReadPaths with requireSameGitRepo allows same-repo files and blocks non-git or cross-repo files", async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-git-scope-"));
+  const repoA = join(base, "repoA");
+  const repoB = join(base, "repoB");
+  const nonGit = join(base, "non-git");
+  mkdirSync(repoA);
+  mkdirSync(repoB);
+  mkdirSync(nonGit);
+
+  execFileSync("git", ["init", "-b", "main", repoA], { stdio: "ignore" });
+  execFileSync("git", ["init", "-b", "main", repoB], { stdio: "ignore" });
+
+  const fileA1 = join(repoA, "a1.js");
+  const fileA2 = join(repoA, "a2.js");
+  const fileB1 = join(repoB, "b1.js");
+  const fileNonGit = join(nonGit, "plain.txt");
+  writeFileSync(fileA1, "export const a1 = 1;\n");
+  writeFileSync(fileA2, "export const a2 = 2;\n");
+  writeFileSync(fileB1, "export const b1 = 1;\n");
+  writeFileSync(fileNonGit, "plain\n");
+  symlinkSync(fileNonGit, join(repoA, "link-outside.txt"));
+
+  try {
+    assert.equal(resolveGitToplevel(fileA1), realpathSync(repoA));
+    assert.equal(resolveGitToplevel(repoA), realpathSync(repoA));
+    assert.equal(resolveGitToplevel(fileNonGit), null);
+
+    const okSameRepo = await validateReadPaths([fileA1, fileA2], MAX_INPUT_BYTES, {
+      requireSameGitRepo: true
+    });
+    assert.equal(okSameRepo.length, 2);
+
+    await assert.rejects(
+      () =>
+        validateReadPaths([fileNonGit], MAX_INPUT_BYTES, {
+          requireSameGitRepo: true
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+
+    await assert.rejects(
+      () =>
+        validateReadPaths([fileA1, fileB1], MAX_INPUT_BYTES, {
+          requireSameGitRepo: true
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+
+    await assert.rejects(
+      () =>
+        validateReadPaths([join(repoA, "link-outside.txt")], MAX_INPUT_BYTES, {
+          requireSameGitRepo: true
+        }),
+      (err) => err.code === "OUTSIDE_ALLOWED_ROOT"
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("validateWritePath blocks PROTECTED_WRITE_PATH targets case-insensitively while allowing normal source/test files", async () => {
+  const wt = mkdtempSync(join(tmpdir(), "ds-prot-write-"));
+  writeFileSync(join(wt, "package.json"), "{}\n");
+  symlinkSync(join(wt, "package.json"), join(wt, "safe-alias.json"));
+
+  try {
+    for (const protectedPath of [
+      "./package.json",
+      "Package.json",
+      "package-lock.json",
+      "pnpm-lock.yaml",
+      "yarn.lock",
+      ".husky/pre-commit",
+      ".github/workflows/ci.yml",
+      "DOCKERFILE",
+      "Makefile",
+      ".gitattributes",
+      ".gitconfig",
+      "safe-alias.json"
+    ]) {
+      await assert.rejects(
+        () => validateWritePath(protectedPath, wt),
+        (err) => err.code === "PROTECTED_WRITE_PATH",
+        `expected PROTECTED_WRITE_PATH for ${protectedPath}`
+      );
+    }
+
+    assert.equal(isProtectedWritePath("Package.json"), true);
+    assert.equal(isProtectedWritePath(".husky/pre-commit"), true);
+    assert.equal(isProtectedWritePath(".github/workflows/ci.yml"), true);
+    assert.equal(isProtectedWritePath("test/unit.test.js"), false);
+    assert.equal(isProtectedWritePath("src/app.js"), false);
+
+    const okTest = await validateWritePath("test/unit.test.js", wt);
+    assert.match(okTest.resolvedOutputPath, /test\/unit\.test\.js$/);
+
+    const okSrc = await validateWritePath("src/app.js", wt);
+    assert.match(okSrc.resolvedOutputPath, /src\/app\.js$/);
+  } finally {
+    rmSync(wt, { recursive: true, force: true });
   }
 });

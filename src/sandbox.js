@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
 import { lstat, readlink, realpath, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const MAX_INPUT_BYTES = 2_000_000;
 export const MAX_RAW_LOG_BYTES = 50_000_000;
@@ -13,11 +15,64 @@ const ALLOWED_ENV_TEMPLATES = new Set([
 const EXACT_SENSITIVE_NAMES = new Set([
   ".env",
   ".credentials.json",
+  "credentials.json",
   "oauth_creds.json",
   ".npmrc",
   ".netrc",
+  ".pypirc",
+  ".pgpass",
+  ".my.cnf",
   "id_rsa",
   "id_ed25519"
+]);
+
+const SENSITIVE_EXTENSIONS = [
+  ".pem",
+  ".key",
+  ".pfx",
+  ".p12",
+  ".kdbx",
+  ".keystore",
+  ".jks"
+];
+
+const SENSITIVE_DIR_SEGMENTS = new Set([
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+  ".password-store",
+  ".claude"
+]);
+
+const SENSITIVE_DIR_SEQUENCES = [
+  [".gemini", "config"],
+  [".gemini", "antigravity", "brain"],
+  [".config", "gcloud"],
+  [".config", "gh"],
+  [".config", "op"]
+];
+
+const ROOT_SENSITIVE_POSIX_PREFIXES = [
+  ["etc"],
+  ["private", "etc"],
+  ["proc"],
+  ["sys"],
+  ["dev"],
+  ["boot"],
+  ["root"]
+];
+
+const PROTECTED_WRITE_BASENAMES = new Set([
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "makefile",
+  "dockerfile",
+  ".gitattributes",
+  ".gitconfig"
 ]);
 
 const ALLOWED_MULTI_AGENT_FILES = new Set([
@@ -60,6 +115,37 @@ function normalizePathSegments(filePath) {
   return segments;
 }
 
+function startsWithSegmentSequence(lowerSegments, prefix) {
+  if (lowerSegments.length < prefix.length) {
+    return false;
+  }
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (lowerSegments[i] !== prefix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasSegmentSequence(lowerSegments, seq) {
+  if (lowerSegments.length < seq.length) {
+    return false;
+  }
+  for (let i = 0; i <= lowerSegments.length - seq.length; i += 1) {
+    let matched = true;
+    for (let j = 0; j < seq.length; j += 1) {
+      if (lowerSegments[i + j] !== seq[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isSensitivePath(filePath, { allowMultiAgentBoard = false } = {}) {
   if (typeof filePath !== "string" || filePath.length === 0) {
     return false;
@@ -70,31 +156,171 @@ export function isSensitivePath(filePath, { allowMultiAgentBoard = false } = {})
     return false;
   }
 
-  for (let i = 0; i < segments.length; i += 1) {
-    if (segments[i].toLowerCase() === ".git") {
+  const lowerSegments = segments.map((seg) => seg.toLowerCase());
+  const isPosixRooted = filePath.startsWith("/") || filePath.startsWith("\\");
+  const isWindowsDriveRooted = /^[a-zA-Z]:[\\/]/.test(filePath);
+
+  if (
+    isPosixRooted &&
+    ROOT_SENSITIVE_POSIX_PREFIXES.some((prefix) =>
+      startsWithSegmentSequence(lowerSegments, prefix)
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    isWindowsDriveRooted &&
+    startsWithSegmentSequence(lowerSegments, ["c:", "windows"])
+  ) {
+    return true;
+  }
+
+  for (let i = 0; i < lowerSegments.length; i += 1) {
+    if (lowerSegments[i] === ".git") {
       const isAllowedBoardFile =
         allowMultiAgentBoard &&
-        segments.length === i + 3 &&
-        segments[i + 1].toLowerCase() === "multi-agent" &&
-        ALLOWED_MULTI_AGENT_FILES.has(segments[i + 2].toLowerCase());
+        lowerSegments.length === i + 3 &&
+        lowerSegments[i + 1] === "multi-agent" &&
+        ALLOWED_MULTI_AGENT_FILES.has(lowerSegments[i + 2]);
       if (!isAllowedBoardFile) {
         return true;
       }
     }
   }
 
-  const lowerBase = segments[segments.length - 1].toLowerCase();
+  if (lowerSegments.some((seg) => SENSITIVE_DIR_SEGMENTS.has(seg))) {
+    return true;
+  }
+
+  if (SENSITIVE_DIR_SEQUENCES.some((seq) => hasSegmentSequence(lowerSegments, seq))) {
+    return true;
+  }
+
+  const lowerBase = lowerSegments[lowerSegments.length - 1];
   if (EXACT_SENSITIVE_NAMES.has(lowerBase)) {
     return true;
   }
   if (lowerBase.startsWith(".env.")) {
     return !ALLOWED_ENV_TEMPLATES.has(lowerBase);
   }
-  if (lowerBase.endsWith(".pem") || lowerBase.endsWith(".key")) {
+  if (
+    (lowerBase.startsWith("client_secret") || lowerBase.startsWith("service-account")) &&
+    lowerBase.endsWith(".json")
+  ) {
+    return true;
+  }
+  if (SENSITIVE_EXTENSIONS.some((ext) => lowerBase.endsWith(ext))) {
     return true;
   }
 
   return false;
+}
+
+export function isProtectedWritePath(relPosixPath) {
+  if (typeof relPosixPath !== "string" || relPosixPath.trim().length === 0) {
+    return false;
+  }
+
+  const segments = normalizePathSegments(relPosixPath);
+  if (segments.length === 0) {
+    return false;
+  }
+
+  const lowerSegments = segments.map((seg) => seg.toLowerCase());
+  if (lowerSegments[0] === ".husky") {
+    return true;
+  }
+  if (lowerSegments[0] === ".github" && lowerSegments[1] === "workflows") {
+    return true;
+  }
+
+  const lowerBase = lowerSegments[lowerSegments.length - 1];
+  return PROTECTED_WRITE_BASENAMES.has(lowerBase);
+}
+
+async function normalizeAllowedRoots(roots) {
+  const normalized = [];
+  for (const root of roots) {
+    if (typeof root !== "string" || root.trim().length === 0) {
+      throw createError(
+        "INVALID_ALLOWED_ROOT",
+        "Allowed read root must be a non-empty directory path"
+      );
+    }
+
+    let realRoot;
+    try {
+      realRoot = await realpath(resolve(root));
+      const st = await stat(realRoot);
+      if (!st.isDirectory()) {
+        throw createError(
+          "INVALID_ALLOWED_ROOT",
+          `Allowed read root is not a directory: ${root}`
+        );
+      }
+    } catch (err) {
+      if (err?.code === "INVALID_ALLOWED_ROOT") {
+        throw err;
+      }
+      throw createError("INVALID_ALLOWED_ROOT", `Invalid allowed read root: ${root}`, err);
+    }
+
+    if (!normalized.includes(realRoot)) {
+      normalized.push(realRoot);
+    }
+  }
+  return normalized;
+}
+
+export async function parseAllowedReadRoots(env = process.env) {
+  const raw = env?.DEEPSEEK_ALLOWED_READ_ROOTS;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return [];
+  }
+
+  const entries = raw
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+
+  if (entries.length === 0) {
+    return [];
+  }
+
+  return normalizeAllowedRoots(entries);
+}
+
+export function resolveGitToplevel(targetPath) {
+  if (typeof targetPath !== "string" || targetPath.trim().length === 0) {
+    return null;
+  }
+
+  const resolved = resolve(targetPath);
+  let dir;
+  try {
+    const st = statSync(resolved);
+    dir = st.isDirectory() ? resolved : dirname(resolved);
+  } catch {
+    dir = dirname(resolved);
+  }
+
+  try {
+    const toplevel = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    if (!toplevel) {
+      return null;
+    }
+    try {
+      return realpathSync(toplevel);
+    } catch {
+      return resolve(toplevel);
+    }
+  } catch {
+    return null;
+  }
 }
 
 export async function validateReadPaths(
@@ -102,10 +328,16 @@ export async function validateReadPaths(
   maxBytes = MAX_INPUT_BYTES,
   options = {}
 ) {
-  const { perFileMaxBytes } = options || {};
+  const { perFileMaxBytes, allowedRoots, requireSameGitRepo = false } = options || {};
   if (!Array.isArray(filePaths) || filePaths.length === 0) {
     throw createError("EMPTY_PATHS", "At least one file path is required");
   }
+
+  const hasAllowedRoots = Array.isArray(allowedRoots) && allowedRoots.length > 0;
+  const normalizedAllowedRoots = hasAllowedRoots
+    ? await normalizeAllowedRoots(allowedRoots)
+    : [];
+  let expectedGitToplevel = null;
 
   const results = [];
   let totalBytes = 0;
@@ -135,6 +367,34 @@ export async function validateReadPaths(
 
     if (isSensitivePath(realPath, { allowMultiAgentBoard: true })) {
       throw createError("SENSITIVE_PATH", `Blocked symlink to sensitive path: ${rawPath}`);
+    }
+
+    if (normalizedAllowedRoots.length > 0) {
+      const isAllowed = normalizedAllowedRoots.some((root) =>
+        isInsideDirectory(root, realPath)
+      );
+      if (!isAllowed) {
+        throw createError(
+          "OUTSIDE_ALLOWED_ROOT",
+          `Path is outside allowed read roots: ${rawPath}`
+        );
+      }
+    } else if (requireSameGitRepo) {
+      const realToplevel = resolveGitToplevel(realPath);
+      if (!realToplevel || !isInsideDirectory(realToplevel, realPath)) {
+        throw createError(
+          "OUTSIDE_ALLOWED_ROOT",
+          `Path is not inside a Git repository worktree: ${rawPath}`
+        );
+      }
+      if (expectedGitToplevel === null) {
+        expectedGitToplevel = realToplevel;
+      } else if (realToplevel !== expectedGitToplevel) {
+        throw createError(
+          "OUTSIDE_ALLOWED_ROOT",
+          `All input paths must belong to the same Git repository (${expectedGitToplevel}): ${rawPath}`
+        );
+      }
     }
 
     let st;
@@ -292,6 +552,14 @@ export async function validateWritePath(outputPath, worktreeRoot) {
     isSensitivePath(resolvedOutputPath)
   ) {
     throw createError("SENSITIVE_PATH", `Blocked writing to sensitive path: ${outputPath}`);
+  }
+
+  const relPosixPath = relative(realWorktreeRoot, resolvedOutputPath).split(sep).join("/");
+  if (isProtectedWritePath(relPosixPath)) {
+    throw createError(
+      "PROTECTED_WRITE_PATH",
+      `Blocked writing to protected path: ${outputPath}`
+    );
   }
 
   return {
