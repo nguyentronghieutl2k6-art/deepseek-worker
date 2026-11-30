@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { readBoard, postHandoff } from "./board.js";
 import { analyzeFiles, generateToFile } from "./deepseek.js";
+import { buildRepoMap } from "./repo-map.js";
 
 function formatToolError(err) {
   return {
@@ -30,15 +31,21 @@ function formatAnalyzeOutput(result) {
   const footer = `[usage: model=${result.model} in=${inTok} out=${outTok} time=${durationMs}ms]`;
   const summary = result.summary ?? "";
   const lines = summary.length > 0 ? summary.split("\n") : [];
-  const cap = typeof result.maxLines === "number" ? result.maxLines : 30;
   if (lines.length === 0) {
     return footer;
   }
-  if (lines.length < cap) {
-    return `${summary}\n${footer}`;
+  const cap = typeof result.maxLines === "number" ? result.maxLines : 30;
+  const lastLine = lines[lines.length - 1];
+  const isTruncated = /^\.\.\. \[truncated to \d+ lines\]$/.test(lastLine);
+  if (isTruncated && lines.length >= cap && cap >= 2) {
+    return [...lines.slice(0, cap - 2), lastLine, footer].join("\n");
   }
-  lines[lines.length - 1] = `${lines[lines.length - 1]} | ${footer}`;
-  return lines.join("\n");
+  return `${summary}\n${footer}`;
+}
+
+function formatRepoMapOutput(result) {
+  const header = `[repo_map: root=${result.root} shown=${result.shownFiles}/${result.totalFiles} truncated=${result.truncated}]`;
+  return result.mapText ? `${header}\n${result.mapText}` : header;
 }
 
 export function createMcpServer(deps = {}) {
@@ -46,30 +53,48 @@ export function createMcpServer(deps = {}) {
 
   const server = new McpServer({
     name: "deepseek-worker",
-    version: "2.1.0"
+    version: "2.2.0"
   });
 
   server.registerTool(
     "deepseek_analyze_files",
     {
       description:
-        "Read files or logs directly from disk via DeepSeek and return a concise summary (default 30 lines, up to 150 lines) plus token usage footer.",
+        "Read files or logs directly from disk via DeepSeek (fast/deep tier, qa_audit/log_root_cause presets, auto log deduplication up to 50MB raw) and return a concise summary plus a separate token usage footer line.",
       inputSchema: {
         file_paths: z
           .array(z.string())
           .describe("Paths to files or logs on disk to analyze (sensitive secret files are blocked)."),
         question: z.string().describe("Specific question or analysis task to answer about the files."),
+        preset: z
+          .enum(["general", "qa_audit", "log_root_cause"])
+          .optional()
+          .describe(
+            "Optional analysis preset: 'general' (default), 'qa_audit' (security/QA table, defaults to tier='deep' and 80 lines), or 'log_root_cause' (incident analysis with auto log compression)."
+          ),
+        tier: z
+          .enum(["fast", "deep"])
+          .optional()
+          .describe(
+            "Optional model tier: 'fast' (DEEPSEEK_MODEL, default deepseek-flash) or 'deep' (DEEPSEEK_PRO_MODEL, default deepseek-v4-pro with thinking auto-enabled)."
+          ),
         thinking: z
           .boolean()
           .optional()
-          .describe("Optional flag to enable DeepSeek reasoning mode (defaults to false)."),
+          .describe("Optional flag to enable or disable DeepSeek reasoning mode (defaults to false for fast, true for deep)."),
+        compress_logs: z
+          .boolean()
+          .optional()
+          .describe(
+            "Optional flag to force (true) or disable (false) streaming log deduplication (auto-enabled for log_root_cause or inputs > 2MB, up to 50MB raw)."
+          ),
         max_lines: z
           .number()
           .int()
           .min(1)
           .max(150)
           .optional()
-          .describe("Optional maximum number of output lines (default 30, max 150 for fact-check or audit tables).")
+          .describe("Optional maximum number of output lines (default 30, 80 for qa_audit, max 150).")
       }
     },
     async (args) => {
@@ -77,7 +102,10 @@ export function createMcpServer(deps = {}) {
         const result = await analyzeFiles({
           filePaths: args.file_paths,
           question: args.question,
+          preset: args.preset,
+          tier: args.tier,
           thinking: args.thinking,
+          compressLogs: args.compress_logs,
           maxLines: args.max_lines,
           env,
           fetchImpl
@@ -110,10 +138,20 @@ export function createMcpServer(deps = {}) {
         worktree_root: z
           .string()
           .describe("Root directory of the active git worktree; writes outside this root are blocked."),
+        tier: z
+          .enum(["fast", "deep"])
+          .optional()
+          .describe(
+            "Optional model tier: 'fast' (DEEPSEEK_MODEL, default deepseek-flash) or 'deep' (DEEPSEEK_PRO_MODEL, default deepseek-v4-pro with thinking auto-enabled)."
+          ),
         thinking: z
           .boolean()
           .optional()
-          .describe("Optional flag to enable DeepSeek reasoning mode (defaults to false).")
+          .describe("Optional flag to enable or disable DeepSeek reasoning mode (defaults to false for fast, true for deep)."),
+        include_repo_map: z
+          .boolean()
+          .optional()
+          .describe("Optional flag to include a local repository map of worktree_root in the prompt context (defaults to false).")
       }
     },
     async (args) => {
@@ -123,12 +161,61 @@ export function createMcpServer(deps = {}) {
           outputPath: args.output_path,
           instruction: args.instruction,
           worktreeRoot: args.worktree_root,
+          tier: args.tier,
           thinking: args.thinking,
+          includeRepoMap: args.include_repo_map,
           env,
           fetchImpl
         });
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+        };
+      } catch (err) {
+        return formatToolError(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "repo_map",
+    {
+      description:
+        "Scan a local repository or directory at $0 API cost and return a filtered file tree with top-level function/class/export signatures (sensitive files and ignored directories are excluded).",
+      inputSchema: {
+        repo_path: z
+          .string()
+          .optional()
+          .describe("Optional path to the repository or directory to scan (defaults to server working directory)."),
+        max_depth: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe("Optional maximum directory depth to include (default 4, max 20)."),
+        max_files: z
+          .number()
+          .int()
+          .min(1)
+          .max(1000)
+          .optional()
+          .describe("Optional maximum number of files to include in the map (default 200, max 1000)."),
+        include_symbols: z
+          .boolean()
+          .optional()
+          .describe("Optional flag to extract top-level symbol signatures per source file (default true).")
+      }
+    },
+    async (args) => {
+      try {
+        const result = await buildRepoMap({
+          repoPath: args.repo_path,
+          maxDepth: args.max_depth,
+          maxFiles: args.max_files,
+          includeSymbols: args.include_symbols
+        });
+        return {
+          content: [{ type: "text", text: formatRepoMapOutput(result) }]
         };
       } catch (err) {
         return formatToolError(err);
