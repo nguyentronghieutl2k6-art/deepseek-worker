@@ -90,15 +90,14 @@ Sau đó:
    claude mcp add-json --scope user deepseek-worker '{"command":"node","args":["/path/to/deepseek-worker/src/index.js"],"env":{"DEEPSEEK_API_KEY":"YOUR_DEEPSEEK_API_KEY","DEEPSEEK_MODEL":"deepseek-flash"}}'
    ```
 
-### Bước 3: Gắn quy tắc vào dự án của bạn
+### Bước 3: Chạy toàn cục cho mọi dự án (khỏi setup từng repo)
 
-Sao chép (hoặc nối vào cuối file sẵn có) các mẫu trong `templates/`:
-- `templates/AGENTS.multi-agent.md` → `AGENTS.md`
-- `templates/CLAUDE.multi-agent.md` → `CLAUDE.md` *(nếu `CLAUDE.md` đã chứa `@AGENTS.md` thì chỉ cần nối vào `AGENTS.md`)*
+- **Cách nhanh nhất (cài 1 lần dùng mãi):** Dán đoạn quy tắc 6 dòng trong [templates/global-rules.md](./templates/global-rules.md) vào cuối `~/.gemini/GEMINI.md` (Antigravity) và `~/.claude/CLAUDE.md` (Claude Code). Từ phiên mới trở đi, mọi dự án và đoạn thoại đều tự động gọi `deepseek-worker` khi gặp file >300 dòng hoặc test >100 dòng.
+- **Tùy chọn gắn riêng cho từng dự án:** Chép skill [templates/skills/multi-agent-setup/SKILL.md](./templates/skills/multi-agent-setup/SKILL.md) vào thư mục skills toàn cục (hoặc dán `templates/AGENTS.multi-agent.md` → `AGENTS.md` và `templates/CLAUDE.multi-agent.md` → `CLAUDE.md`).
 
 ## Cách dùng hằng ngày (đơn giản, không cần nhớ đường dẫn)
 
-- Mở dự án ở chế độ **Worktree** trên **Claude Desktop (tab Code)** và **Antigravity**.
+- Mở dự án ở chế độ **Worktree** trên **Claude Desktop (tab Code — chọn môi trường Local)** và **Antigravity**.
 - Khi làm xong một chặng ở Claude → gõ `/handoff` (Claude tự test → commit nhánh → ghi bảng tin bàn giao).
 - Sang Antigravity → nhắn *"Đọc board làm tiếp"* → xong việc nhắn *"handoff"*.
 - Khi gặp log lỗi dài hoặc cần viết nhiều test → nhắn *"Nhờ DeepSeek đọc file lỗi này"* hoặc *"Nhờ DeepSeek viết unit test cho file này"*.
