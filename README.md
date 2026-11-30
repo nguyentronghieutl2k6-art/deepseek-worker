@@ -1,38 +1,40 @@
 # deepseek-worker (v2.2)
 
-🌐 **Tiếng Việt** | [English](./README.en.md)
+[![CI](https://github.com/nguyentronghieutl2k6-art/deepseek-worker/actions/workflows/ci.yml/badge.svg)](https://github.com/nguyentronghieutl2k6-art/deepseek-worker/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-MCP Server chạy qua `stdio` giúp phối hợp an toàn giữa **Claude Code**, **Google Antigravity** và **DeepSeek API** (`deepseek-flash` nhanh & `deepseek-v4-pro` suy luận sâu) trên nhiều **Git Worktree** — giữ gọn ngữ cảnh gói cá nhân, nén log luồng tới 50 MB, lập bản đồ mã nguồn cục bộ tốn \$0, đồng bộ trạng thái xuyên nhánh không xung đột và tuân thủ nghiêm ngặt Điều khoản dịch vụ (ToS).
+🌐 **English** | [Tiếng Việt](./README.vi.md)
 
-## Tại sao cần `deepseek-worker`?
+A `stdio`-based MCP Server for safely coordinating **Claude Code**, **Google Antigravity**, and the **DeepSeek API** (`deepseek-flash` fast tier & `deepseek-v4-pro` deep reasoning tier) across multiple **Git Worktrees** — preserving personal plan context/quota, streaming-compressing logs up to 50 MB, generating zero-cost local repository maps, syncing cross-branch handoffs without conflicts, and strictly respecting Terms of Service (ToS).
 
-Khi kết hợp nhiều AI coding agent trên cùng một dự án, bạn thường gặp 3 vấn đề:
-1. **Lệch trạng thái giữa các Git Worktree:** File `HANDOFF.md` nằm trong nhánh Git bị cũ khi hai agent code song song ở hai nhánh khác nhau.
-2. **Tốn ngược hạn mức (quota) gói cá nhân:** Nếu một tool MCP chỉ trả về hàng trăm dòng code/log dưới dạng văn bản, agent chính vẫn phải nuốt hết vào ngữ cảnh của mình.
-3. **Rủi ro khóa tài khoản Pro:** Tự động bọc vòng lặp CLI gói cá nhân (`agy -p`, `claude -p`) hoặc chia sẻ OAuth token vi phạm ToS.
+## Why `deepseek-worker`?
 
-`deepseek-worker` giải quyết cả 3 vấn đề bằng thiết kế **Path-based I/O + Nén log luồng + Bản đồ repo cục bộ \$0 + Shared Board trong `.git/multi-agent/` + Human-in-the-loop**.
+When combining multiple AI coding agents on the same repository, three problems routinely show up:
+1. **Stale handoffs across Git Worktrees:** A branch-tracked `HANDOFF.md` goes out of date as soon as two agents commit on separate branches in parallel.
+2. **Reverse quota drain on personal plans:** If an MCP tool dumps hundreds of lines of raw code or logs back into chat, the primary agent still has to ingest all of it into its context window.
+3. **Pro account ban risk:** Wrapping personal-plan CLIs in automated loops (`agy -p`, `claude -p`) or sharing OAuth tokens violates ToS.
 
-## Kiến trúc tổng thể
+`deepseek-worker` solves all three via **Path-based I/O + Streaming Log Compression + \$0 Local Repo Map + Shared Board in `.git/multi-agent/` + Human-in-the-loop**.
+
+## Architecture
 
 ```mermaid
 flowchart TD
-    User["Người dùng (Giao việc, chuyển ca & duyệt Merge)"]
+    User["Human (Task dispatch, shift handoff & merge approval)"]
 
-    subgraph Worktrees["Git Worktrees tách biệt"]
-        Main["main (Chốt Contract & Bản ổn định)"]
-        Arch["Worktree Claude Code (Kiến trúc & Backend)"]
-        UI["Worktree Antigravity (UI & Browser Use)"]
+    subgraph Worktrees["Isolated Git Worktrees"]
+        Main["main (Stable contracts & releases)"]
+        Arch["Claude Code Worktree (Architecture & Backend)"]
+        UI["Antigravity Worktree (UI & Browser Use)"]
     end
 
-    subgraph SharedGit["Thư mục Git dùng chung (.git/multi-agent/)"]
-        Board["board.json + HANDOFF.live.md (Khóa board.lock + rev)"]
+    subgraph SharedGit["Shared Git Common Dir (.git/multi-agent/)"]
+        Board["board.json + HANDOFF.live.md (board.lock + rev)"]
     end
 
     subgraph MCP["MCP Server: deepseek-worker v2.2.0"]
-        Analyze["deepseek_analyze_files (preset + tier + nén log 50MB)"]
+        Analyze["deepseek_analyze_files (preset + tier + 50MB log compression)"]
         Generate["deepseek_generate_to_file (tier + include_repo_map)"]
-        RepoMap["repo_map (Quét cây + chữ ký hàm cục bộ $0)"]
+        RepoMap["repo_map (Local $0 tree + symbol scanner)"]
         Sync["read_board / post_handoff"]
     end
 
@@ -51,21 +53,21 @@ flowchart TD
     Generate --> Worktrees
 ```
 
-## 5 MCP Tools cung cấp
+## 5 MCP Tools
 
-| Tool | Mục đích | Điểm an toàn / tối ưu |
+| Tool | Purpose | Safety & Optimization |
 | :--- | :--- | :--- |
-| `deepseek_analyze_files` | Đọc file/log trực tiếp từ đĩa qua DeepSeek; hỗ trợ `preset` (`general` / `qa_audit` / `log_root_cause`), `tier` (`fast` -> `deepseek-flash`, `deep` -> `deepseek-v4-pro` tự bật `thinking`), `compress_logs` và `max_lines` (mặc định 30, 80 cho `qa_audit`, tối đa 150) | Tự động nén log luồng tới **50 MB** (gom dòng trùng `[×N]`, giữ nguyên `ERROR`/stack trace) để tổng tải gửi API luôn **≤ 2 MB**; dòng `[usage: ...]` luôn tách riêng không làm vỡ bảng Markdown; chặn mọi file bí mật. |
-| `deepseek_generate_to_file` | Đọc file tham chiếu, gọi DeepSeek (`tier: "fast" \| "deep"`) sinh unit test / mock data / boilerplate, hỗ trợ `include_repo_map: true` để đính kèm bản đồ mã nguồn cục bộ | Ghi thẳng xuống đĩa trong biên `worktree_root` (chặn `..` và symlink thoát biên), bóc vỏ code fence, **không đẩy code thô về ngữ cảnh chính**. |
-| `repo_map` | Quét cục bộ cấu trúc thư mục và chữ ký hàm/class/export chính (`repo_path`, `max_depth`, `max_files`, `include_symbols`) | Chạy cục bộ qua `git ls-files` (hoặc duyệt thư mục bỏ qua thư mục rác), lọc mọi file nhạy cảm qua `isSensitivePath`, **tốn \$0 API và không cần `DEEPSEEK_API_KEY`**. |
-| `read_board` | Đọc bảng tin bàn giao mới nhất từ `<git-common-dir>/multi-agent/board.json` kèm `decisions` ghim và `worktreeStatus.behindMain` | Dùng chung tức thời giữa mọi Git Worktree của cùng dự án, tốn \$0 API. |
-| `post_handoff` | Ghi trạng thái bàn giao (`changed_files`, `contracts_changed`, `next_tasks`, `blockers`, `decisions`) | Khóa file độc quyền `board.lock` + kiểm tra phiên bản lạc quan `rev` (`REV_CONFLICT`), tự xuất `HANDOFF.live.md`. |
+| `deepseek_analyze_files` | Reads files/logs directly from disk and sends them to DeepSeek; supports `preset` (`general` / `qa_audit` / `log_root_cause`), `tier` (`fast` -> `deepseek-flash`, `deep` -> `deepseek-v4-pro` with `thinking` enabled by default), `compress_logs`, and `max_lines` (default 30, 80 for `qa_audit`, max 150) | Automatically stream-compresses repetitive logs up to **50 MB** (deduplicating lines into `[×N]` while preserving `ERROR`/stack traces) so the outbound API payload stays **≤ 2 MB**; `[usage: ...]` always renders on its own line without breaking Markdown tables; blocks all sensitive files. |
+| `deepseek_generate_to_file` | Reads reference files, calls DeepSeek (`tier: "fast" \| "deep"`) to generate unit tests / mock data / boilerplate, with optional `include_repo_map: true` to attach a local repo map | Writes directly to disk inside `worktree_root` (blocks `..` and escaping symlinks), strips Markdown code fences, and **never dumps raw generated code back into the primary context**. |
+| `repo_map` | Locally scans directory structure and key function/class/export signatures (`repo_path`, `max_depth`, `max_files`, `include_symbols`) | Runs locally via `git ls-files` (or directory walk skipping build/dependency folders), filters every path through `isSensitivePath`, **costs \$0 API and requires no `DEEPSEEK_API_KEY`**. |
+| `read_board` | Reads the latest handoff board from `<git-common-dir>/multi-agent/board.json` including pinned `decisions` and `worktreeStatus.behindMain` | Instantly shared across every Git Worktree of the same repository at \$0 API cost. |
+| `post_handoff` | Writes handoff state (`changed_files`, `contracts_changed`, `next_tasks`, `blockers`, `decisions`) | Uses exclusive `board.lock` + optimistic `rev` concurrency check (`REV_CONFLICT`), and automatically renders `HANDOFF.live.md`. |
 
-## Cài đặt nhanh trong 3 bước
+## Quick Start (3 Steps)
 
-Yêu cầu: **Node.js >= 22**, **Git**, và API key từ [DeepSeek Platform](https://platform.deepseek.com).
+Requirements: **Node.js >= 22**, **Git**, and an API key from [DeepSeek Platform](https://platform.deepseek.com).
 
-### Bước 1: Clone & cài đặt phụ thuộc
+### Step 1: Clone & install dependencies
 
 ```bash
 git clone https://github.com/nguyentronghieutl2k6-art/deepseek-worker.git
@@ -74,46 +76,46 @@ npm install
 npm test
 ```
 
-### Bước 2: Chạy trình cài đặt không phá hủy
+### Step 2: Run the non-destructive installer
 
-Xem trước các thay đổi (mặc định `--dry-run`, không ghi đĩa):
+Preview changes first (defaults to `--dry-run`, does not touch disk):
 
 ```bash
 node scripts/install-customizations.js --dry-run
 ```
 
-Áp dụng cài đặt (chép skill/lệnh `/handoff` cho Antigravity & Claude Code và gộp `deepseek-worker` vào `~/.gemini/config/mcp_config.json` mà giữ nguyên mọi MCP server và khóa sẵn có):
+Apply installation (copies `/handoff` skill/command for Antigravity & Claude Code and merges `deepseek-worker` into `~/.gemini/config/mcp_config.json` without clobbering existing MCP servers or keys):
 
 ```bash
 node scripts/install-customizations.js --apply
 ```
 
-Sau đó:
-1. Mở `~/.gemini/config/mcp_config.json`, thay `YOUR_DEEPSEEK_API_KEY` bằng khóa DeepSeek thật của bạn (`chmod 600 ~/.gemini/config/mcp_config.json`). Có thể cấu hình thêm `DEEPSEEK_PRO_MODEL` (mặc định `deepseek-v4-pro`) cạnh `DEEPSEEK_MODEL` (mặc định `deepseek-flash`).
-2. Đăng ký cho Claude Code bằng lệnh mà trình cài đặt in ra (thay đường dẫn và khóa thật của bạn):
+Next:
+1. Open `~/.gemini/config/mcp_config.json`, replace `YOUR_DEEPSEEK_API_KEY` with your real DeepSeek key (`chmod 600 ~/.gemini/config/mcp_config.json`). You can also optionally set `DEEPSEEK_PRO_MODEL` (defaults to `deepseek-v4-pro`) alongside `DEEPSEEK_MODEL` (defaults to `deepseek-flash`).
+2. Register for Claude Code using the command printed by the installer (replace the path and key with yours):
    ```bash
    claude mcp add-json --scope user deepseek-worker '{"command":"node","args":["/path/to/deepseek-worker/src/index.js"],"env":{"DEEPSEEK_API_KEY":"YOUR_DEEPSEEK_API_KEY","DEEPSEEK_MODEL":"deepseek-flash","DEEPSEEK_PRO_MODEL":"deepseek-v4-pro"}}'
    ```
 
-### Bước 3: Chạy toàn cục cho mọi dự án (khỏi setup từng repo)
+### Step 3: Enable globally across all projects (no per-repo setup)
 
-- **Cách nhanh nhất (cài 1 lần dùng mãi):** Dán đoạn quy tắc ngắn trong [templates/global-rules.md](./templates/global-rules.md) vào cuối `~/.gemini/GEMINI.md` (Antigravity) và `~/.claude/CLAUDE.md` (Claude Code). Từ phiên mới trở đi, mọi dự án và đoạn thoại đều tự động gọi 5 tools của `deepseek-worker` đúng ngưỡng.
-- **Tùy chọn gắn riêng cho từng dự án:** Chép skill [templates/skills/multi-agent-setup/SKILL.md](./templates/skills/multi-agent-setup/SKILL.md) vào thư mục skills toàn cục (hoặc dán `templates/AGENTS.multi-agent.md` → `AGENTS.md` và `templates/CLAUDE.multi-agent.md` → `CLAUDE.md`).
+- **Fastest way (configure once, use everywhere):** Append the snippet from [templates/global-rules.md](./templates/global-rules.md) to `~/.gemini/GEMINI.md` (Antigravity) and `~/.claude/CLAUDE.md` (Claude Code). Every new session will automatically delegate to all 5 `deepseek-worker` tools when thresholds are met.
+- **Optional per-project setup:** Copy [templates/skills/multi-agent-setup/SKILL.md](./templates/skills/multi-agent-setup/SKILL.md) into your global skills directory (or copy `templates/AGENTS.multi-agent.md` → `AGENTS.md` and `templates/CLAUDE.multi-agent.md` → `CLAUDE.md`).
 
-## Cách dùng hằng ngày (đơn giản, không cần nhớ đường dẫn)
+## Daily Workflow
 
-- Mở dự án ở chế độ **Worktree** trên **Claude Desktop (tab Code — chọn môi trường Local)** và **Antigravity**.
-- Khi cần nắm nhanh cấu trúc dự án lớn → gọi `repo_map` (\$0 API).
-- Khi làm xong một chặng ở Claude → gõ `/handoff` (Claude tự test → commit nhánh → ghi bảng tin bàn giao).
-- Sang Antigravity → nhắn *"Đọc board làm tiếp"* → xong việc nhắn *"handoff"*.
-- Khi gặp log lỗi dài (tới 50 MB), cần rà soát bảo mật (`qa_audit`) hoặc viết nhiều test → nhắn *"Nhờ DeepSeek phân tích log này"*, *"Nhờ DeepSeek audit bảo mật file này"* hoặc *"Nhờ DeepSeek viết unit test cho file này"*.
+- Open your repository in **Worktree** mode on **Claude Desktop (Code tab — Local)** and **Antigravity**.
+- To orient quickly in a large codebase → call `repo_map` (\$0 API).
+- After finishing a milestone in Claude → run `/handoff` (runs verification → commits on branch → posts to shared board).
+- Switch to Antigravity → ask *"Read the board and continue"* → finish with *"handoff"*.
+- For large logs (up to 50 MB), deep security/QA reviews (`qa_audit`), or bulk test generation → ask *"Have DeepSeek analyze this log"*, *"Run a DeepSeek qa_audit on this file"*, or *"Have DeepSeek generate unit tests for this file"*.
 
-## Nguyên tắc An toàn & Bảo mật
+## Security & Safety Principles
 
-- **Không bọc CLI gói cá nhân:** Không tự động chạy `agy -p` hay `claude -p`.
-- **Không đụng chạm OAuth / Bí mật:** Sandbox chuẩn hóa dot-segments (chặn cả dạng `.env/.`), chặn đọc/ghi `.env` (cho phép `.env.example`, `.env.sample`, `.env.template`), `.credentials.json`, `oauth_creds.json`, `.npmrc`, `.netrc`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.git/*`, từ chối file nhị phân chứa byte `\0` khi nén log, và chặn ghi ra ngoài `worktree_root` kể cả qua symlink treo.
-- **Kiểm thử tự động:** `npm test` (44 bài kiểm thử gồm Git Worktree thật, symlink, sandbox, nén log luồng, `repo_map`, định tuyến model/preset, giao thức MCP qua `InMemoryTransport` + `StdioClientTransport` và trình cài đặt).
+- **No personal-plan CLI wrapping:** Never automates or wraps `agy -p` or `claude -p`.
+- **Zero OAuth / secret access:** Sandbox normalizes dot-segments (blocking bypasses like `.env/.`), blocks reading/writing `.env` (allowing `.env.example`, `.env.sample`, `.env.template`), `.credentials.json`, `oauth_creds.json`, `.npmrc`, `.netrc`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.git/*`, rejects binary files containing `\0` during log compression, and blocks writes outside `worktree_root` including dangling symlinks.
+- **Automated test suite:** `npm test` (44 tests covering real Git Worktrees, symlinks, sandbox hardening, streaming log deduplication, `repo_map`, model/preset routing, MCP protocol over `InMemoryTransport` + `StdioClientTransport`, and the installer).
 
-## Giấy phép
+## License
 
 [MIT](./LICENSE)
